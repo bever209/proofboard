@@ -1,0 +1,266 @@
+//! End-to-end sync tests: real server, real WebSockets, and the same
+//! `Board` client logic the browser runs (compiled natively here).
+
+use futures::{SinkExt, StreamExt};
+use proofboard_server::{router, serve, store::Store};
+use proofboard_wasm::Board;
+use std::net::SocketAddr;
+use std::time::Duration;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Client {
+    board: Board,
+    ws: Option<Ws>,
+}
+
+impl Client {
+    fn new(session: u32) -> Self {
+        Client {
+            board: Board::new(0xabc, session),
+            ws: None,
+        }
+    }
+
+    async fn connect(&mut self, addr: SocketAddr, room: &str) {
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{room}"))
+            .await
+            .unwrap();
+        ws.send(Message::Binary(self.board.hello("t".into(), 0).into()))
+            .await
+            .unwrap();
+        self.ws = Some(ws);
+        self.until(|b| b.is_online()).await;
+    }
+
+    fn disconnect(&mut self) {
+        self.ws = None;
+        self.board.disconnected();
+    }
+
+    async fn flush(&mut self) {
+        let Some(ws) = self.ws.as_mut() else { return };
+        while let Some(b) = self.board.next_outgoing() {
+            ws.send(Message::Binary(b.into())).await.unwrap();
+        }
+    }
+
+    /// Process incoming messages until `cond` holds (or panic after 5 s).
+    async fn until(&mut self, cond: impl Fn(&Board) -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            self.flush().await;
+            if cond(&self.board) {
+                return;
+            }
+            let ws = self.ws.as_mut().expect("not connected");
+            match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(Message::Binary(b)))) => {
+                    self.board.receive(&b).unwrap();
+                }
+                Ok(Some(Ok(_))) => {}
+                Ok(other) => panic!("connection ended: {other:?}"),
+                Err(_) => panic!("timed out; stats {}", self.board.stats_json()),
+            }
+        }
+    }
+
+    async fn synced(&mut self) {
+        self.until(|b| b.unsynced() == 0).await;
+    }
+
+    fn elements(&self) -> String {
+        self.board.elements_json()
+    }
+}
+
+async fn start(store: Store) -> SocketAddr {
+    serve("127.0.0.1:0", router(store, None)).await.unwrap().0
+}
+
+#[tokio::test]
+async fn edits_reach_other_clients() {
+    let addr = start(Store::memory()).await;
+    let (mut a, mut b) = (Client::new(1), Client::new(2));
+    a.connect(addr, "r1").await;
+    b.connect(addr, "r1").await;
+
+    a.board.add_stroke(
+        10.0,
+        10.0,
+        0xff0000,
+        3.0,
+        vec![0.0, 0.0, 5.0, 5.0, 9.0, 2.0],
+    );
+    let t = a.board.add_text(100.0, 50.0, "e^{i\\pi}");
+    a.synced().await;
+    b.until(|b| b.elements_json().contains("e^{i\\\\pi}")).await;
+
+    // Concurrent edits to the same text box from both sides.
+    a.board.edit_text(&t, 8, 0, " + 1 = 0").unwrap();
+    b.board.edit_text(&t, 0, 0, "Euler: ").unwrap();
+    a.synced().await;
+    b.synced().await;
+    let want = "Euler: e^{i\\\\pi} + 1 = 0";
+    a.until(|x| x.elements_json().contains(want)).await;
+    b.until(|x| x.elements_json().contains(want)).await;
+    assert_eq!(a.elements(), b.elements());
+}
+
+#[tokio::test]
+async fn offline_edits_merge_on_reconnect() {
+    let addr = start(Store::memory()).await;
+    let (mut a, mut b) = (Client::new(1), Client::new(2));
+    a.connect(addr, "r2").await;
+    b.connect(addr, "r2").await;
+    let t = a.board.add_text(0.0, 0.0, "x");
+    a.synced().await;
+    b.until(|b| b.elements_json().contains("\"x\"")).await;
+
+    a.disconnect();
+    // Both keep working; A is offline.
+    a.board.edit_text(&t, 1, 0, "^2").unwrap();
+    for i in 0..20 {
+        a.board
+            .add_stroke(i as f32, 0.0, 0, 1.0, vec![0.0, 0.0, 1.0, 1.0]);
+    }
+    b.board.edit_text(&t, 0, 0, "f(x) = ").unwrap();
+    b.synced().await;
+    assert!(a.board.unsynced() > 0);
+
+    a.connect(addr, "r2").await;
+    a.synced().await;
+    b.until(|b| b.elements_json().matches("stroke").count() == 20)
+        .await;
+    a.until(|a| a.elements_json().contains("f(x) = x^2")).await;
+    assert_eq!(a.elements(), b.elements());
+}
+
+#[tokio::test]
+async fn late_joiner_gets_history_and_presence() {
+    let addr = start(Store::memory()).await;
+    let mut a = Client::new(1);
+    a.connect(addr, "r3").await;
+    for i in 0..50 {
+        a.board
+            .add_stroke(i as f32, i as f32, 0, 1.0, vec![0.0, 0.0, 2.0, 2.0]);
+    }
+    a.board.set_presence(true, 5.0, 6.0, 0.0, 0.0, vec![]);
+    a.synced().await;
+    let mut c = Client::new(3);
+    c.connect(addr, "r3").await;
+    assert_eq!(c.elements(), a.elements());
+    assert!(
+        c.board.peers_json().contains("[5.0,6.0]"),
+        "{}",
+        c.board.peers_json()
+    );
+}
+
+#[tokio::test]
+async fn sqlite_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pb.db");
+    let db = db.to_str().unwrap();
+    let want;
+    {
+        let (addr, h) = serve(
+            "127.0.0.1:0",
+            router(Store::sqlite(db, true).unwrap(), None),
+        )
+        .await
+        .unwrap();
+        let mut a = Client::new(1);
+        a.connect(addr, "persist").await;
+        let t = a.board.add_text(1.0, 2.0, "\\int_0^1 x\\,dx");
+        a.board
+            .add_stroke(3.0, 4.0, 7, 2.0, vec![0.0, 0.0, 1.5, 1.25]);
+        a.board.move_element(&t, 9.0, 9.0).unwrap();
+        a.synced().await; // acknowledged = committed
+        want = a.elements();
+        h.abort();
+    }
+    let addr = start(Store::sqlite(db, true).unwrap()).await;
+    let mut b = Client::new(2);
+    b.connect(addr, "persist").await;
+    assert_eq!(b.elements(), want);
+}
+
+#[tokio::test]
+async fn reloaded_client_uploads_old_session_ops() {
+    // A tab edits offline, is closed (ops saved to IndexedDB), and a new tab
+    // with a new session id loads them and must upload them.
+    let addr = start(Store::memory()).await;
+    let mut old = Client::new(1);
+    old.board.add_text(0.0, 0.0, "offline only");
+    let saved = old.board.save();
+    let mut fresh = Client::new(2);
+    fresh.board.load(&saved).unwrap();
+    fresh.connect(addr, "r5").await;
+    fresh.synced().await;
+    let mut other = Client::new(3);
+    other.connect(addr, "r5").await;
+    assert!(other.elements().contains("offline only"));
+}
+
+#[tokio::test]
+async fn garbage_closes_the_connection() {
+    let addr = start(Store::memory()).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/bad"))
+        .await
+        .unwrap();
+    ws.send(Message::Binary(vec![0xff, 0xff, 0xff, 0xff].into()))
+        .await
+        .unwrap();
+    let r = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if matches!(m, Message::Close(_)) {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(r.is_ok(), "server kept a connection that sent garbage");
+    let resp = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/bad%20name")).await;
+    assert!(resp.is_err(), "invalid room name should be rejected");
+}
+
+/// Two servers sharing one Redis: edits through one reach clients of the
+/// other. Needs a Redis server; CI provides one via REDIS_URL.
+#[tokio::test]
+async fn two_servers_share_a_board_through_redis() {
+    let Ok(url) = std::env::var("REDIS_URL") else {
+        // CI sets PROOFBOARD_REQUIRE_REDIS so this can't silently skip there.
+        assert!(
+            std::env::var("PROOFBOARD_REQUIRE_REDIS").is_err(),
+            "REDIS_URL is required"
+        );
+        eprintln!("REDIS_URL not set; skipping");
+        return;
+    };
+    let room = format!("redis-{}", std::process::id());
+    let s1 = start(Store::redis(&url).await.unwrap()).await;
+    let s2 = start(Store::redis(&url).await.unwrap()).await;
+    let (mut a, mut b) = (Client::new(1), Client::new(2));
+    a.connect(s1, &room).await;
+    b.connect(s2, &room).await;
+    let t = a.board.add_text(0.0, 0.0, "across servers");
+    a.synced().await;
+    b.until(|b| b.elements_json().contains("across servers"))
+        .await;
+    b.board.edit_text(&t, 0, 0, ">> ").unwrap();
+    b.board.set_presence(true, 1.0, 2.0, 0.0, 0.0, vec![]);
+    b.synced().await;
+    a.until(|a| {
+        a.elements_json().contains(">> across servers") && a.peers_json().contains("[1.0,2.0]")
+    })
+    .await;
+    // A third server starting later loads the whole history from the stream.
+    let s3 = start(Store::redis(&url).await.unwrap()).await;
+    let mut c = Client::new(3);
+    c.connect(s3, &room).await;
+    assert_eq!(c.elements(), a.elements());
+}

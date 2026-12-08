@@ -1,0 +1,9 @@
+{
+  "name": "Proofboard",
+  "short_name": "Proofboard",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#fbfaf7",
+  "theme_color": "#1f2933",
+  "icons": [{ "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

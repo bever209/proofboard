@@ -1,0 +1,8 @@
+{
+  "offline_merge_20k_each_ms": 115.3,
+  "replay_ops_per_sec": 10368842.0,
+  "size_ratio": 17.3,
+  "stroke_200pts_binary_bytes": 422,
+  "stroke_200pts_json_bytes": 7309,
+  "typing_ops_per_sec": 7413998.0
+}
