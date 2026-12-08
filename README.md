@@ -4,9 +4,17 @@ A shared whiteboard for math. Several people draw and write LaTeX on the same bo
 
 I built it with the middle school math program I run in mind: we work through problems together over Zoom, and screen sharing makes everyone but the presenter a spectator.
 
+![two browsers editing one board, one of them offline](docs/img/demo.gif)
+
+*Two browsers on one board, recorded by a Playwright script ([`web/e2e/demo.spec.ts`](web/e2e/demo.spec.ts)):*
+1. *Ink appears live on the other screen as it is drawn.*
+2. *LaTeX renders as it is typed.*
+3. *The left user then goes offline and keeps working ("4 unsynced") while the right user adds a formula.*
+4. *When the left user reconnects, both sets of edits merge.*
+
 ![two people working on a proof](docs/img/board.png)
 
-*Two users on one board: Ramanujan's cursor and the circle he is still drawing show up live for Noether. Every formula is LaTeX rendered with KaTeX.*
+*A still: Ramanujan's cursor and the circle he is still drawing show up live for Noether.*
 
 ## How it works
 
