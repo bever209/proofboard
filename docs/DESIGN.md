@@ -62,7 +62,7 @@ Without compaction, a board's history only grows: every move, keystroke and undo
 A **snapshot** is the board's state at a version vector: every element, including tombstones and hidden elements, since undo and later inserts still need them. The server takes one after `--compact-every` edits (10,000 by default):
 
 1. It snapshots only committed state, with nothing waiting on missing dependencies. Edits are applied, then committed, before the check runs.
-2. It stores the snapshot and deletes the ops it covers in the same SQLite transaction, then gives the freed pages back to the file system (incremental vacuum).
+2. It stores the snapshot and deletes the ops it covers in the same SQLite transaction. SQLite reuses the freed pages. With `--reclaim-space`, it also gives them back to the file system (incremental vacuum).
 3. It drops the in-memory log. The document remembers the snapshot's version vector as its `base`.
 
 On Hello, the server compares the client's version vector with `base`. If the client has everything up to the snapshot, it gets ops as before. If not (a new user, or one who was offline across a compaction), or if it is missing more than 2,000 ops, it gets the snapshot.
@@ -73,7 +73,10 @@ Browsers save to IndexedDB the same way: a snapshot plus the unacknowledged ops.
 
 **With Redis**, a snapshot is stored with the last stream entry it covers, and the stream is trimmed up to that entry. Two servers can compact the same board at about the same time, and a stale snapshot must never replace a newer one: the entries the newer one trimmed would be gone. So a Lua script does the compare, store and trim atomically, and stores only a snapshot that covers more of the stream than the current one.
 
-**A bug the tests caught:** SQLite's `incremental_vacuum` frees one page each time its result is stepped. My first version stepped it once through `execute_batch`, so compaction deleted the rows but left the file as large as before. The fix steps every row, and the SQLite test now checks that no free pages remain. I confirmed that check fails on the old code.
+**Two things measurement caught:**
+
+- **The vacuum did nothing at first.** SQLite's `incremental_vacuum` frees one page each time its result is stepped. My first version stepped it once through `execute_batch`, so compaction deleted the rows but left the file as large as before. The fix steps every row. The SQLite test now checks that no free pages remain, and I confirmed that check fails on the old code.
+- **The vacuum mode had a cost.** After compaction, the load test's p99 looked worse. Alternating runs of the old and new servers showed it was real but small: about 34 ms versus 49 ms at p99. A build without `auto_vacuum` matched the old server, so the cause was incremental vacuum mode, which adds pointer-map writes to every commit. Shrinking the file is now opt-in (`--reclaim-space`). By default, freed space is reused, and the file stops growing instead of shrinking.
 
 ## The server
 

@@ -51,13 +51,16 @@ Zero errors in every run.
 - **The cost of real durability:** with the plain `fsync` most setups use on macOS, the same workload has p50 latency under 1 ms. The difference is the cost of making sure an acknowledged stroke survives a power cut.
 
 **Joining a board with a long history** (`proofboard-loadtest join`):
-- **Setup:** one board with 502,050 edits (2,000 strokes, 200,000 keystrokes in 50 LaTeX boxes, 300,000 moves), then a fresh user joins. The median of 5 joins, repeated in 3 runs, is in [`join.jsonl`](docs/bench/join.jsonl).
+- **Setup:** one board with 502,050 edits (2,000 strokes, 200,000 keystrokes in 50 LaTeX boxes, 300,000 moves), then a fresh user joins. Each number is the median of 5 joins, from 2 runs per mode ([`join.jsonl`](docs/bench/join.jsonl)).
 
-| | history only (`--compact-every 0`) | with snapshots (default) |
-|---|---|---|
-| Time for a new user to join | 100 to 112 ms | 9 to 10 ms (about 11x faster) |
-| Data sent to them | 9.3 MB | 1.6 MB |
-| SQLite file on disk | 39.4 MB | 1.7 MB (23x smaller) |
+| | history only (`--compact-every 0`) | snapshots (default) | snapshots + `--reclaim-space` |
+|---|---|---|---|
+| Time for a new user to join | 120 to 123 ms | 9 to 12 ms (about 12x faster) | 11 ms |
+| Data sent to them | 9.3 MB | 1.6 MB | 1.6 MB |
+| SQLite file on disk | 39.3 MB | 28 to 32 MB, then stops growing | 1.7 MB (23x smaller) |
+
+- **Why the default file doesn't shrink:** without `--reclaim-space`, SQLite keeps the space compaction freed and reuses it, so the file stays at the largest size it reached. Here that is big because the benchmark uploads about 400,000 edits in one burst before the first compaction runs.
+- **Why reclaiming is off by default:** shrinking needs SQLite's incremental vacuum mode, which adds bookkeeping writes to every commit. In alternating runs of the 1,000-client load test, that raised p99 delivery latency from about 34 ms to about 49 ms. Without it, the new server matched the old one.
 
 On boards that are mostly pen strokes, the gain is smaller (81 to 28 ms in my test), because a stroke's points are state, not history.
 
@@ -81,7 +84,7 @@ Typing started at 8,300 ops/s. Two caches in the sequence CRDT took it past 7 mi
 | The tests can fail | Deliberately breaking the RGA ordering rule, the last-writer-wins comparison, or the position cache makes the property tests fail. I checked each one. |
 | Text | Random edit sequences must match a plain `String` receiving the same edits. |
 | Compaction | A property test models the real setup: one server and several clients. The server compacts at random moments while clients go offline, edit, reload from local storage under new session ids, and catch up through ops or snapshots. Nothing may be lost and everyone must converge. Breaking the rebase step, or letting the server serve history it already deleted, makes it fail. |
-| Server | Real server and real WebSockets, driven by the same client code the browser runs (compiled natively): sync, offline merge, late joiners, SQLite restart, compaction (history really deleted and the file really shrunk, restart from a snapshot, an offline user rejoining after compaction, Redis stream trimming across three servers), uploads from a closed tab's local copy, malformed input, and two servers sharing a board through Redis (in CI). |
+| Server | Real server and real WebSockets, driven by the same client code the browser runs (compiled natively): sync, offline merge, late joiners, SQLite restart, compaction (history really deleted, the file really shrunk with `--reclaim-space`, restart from a snapshot, an offline user rejoining after compaction, Redis stream trimming across three servers), uploads from a closed tab's local copy, malformed input, and two servers sharing a board through Redis (in CI). |
 | Browser | [Playwright](https://playwright.dev) drives two separate browser sessions with mouse and keyboard: live strokes and LaTeX, two people typing in the same formula at once, offline edits merging, reload from IndexedDB, undo/redo/move/erase, cursors, and a late joiner plus an offline user catching up after the server compacts. All 7 pass repeatedly (21/21 in a 3x run). |
 | Web logic | Vitest unit tests for text diffing (in code points, not UTF-16), hit testing and the camera. |
 
@@ -104,6 +107,7 @@ Other modes:
 - `--memory` keeps nothing on disk.
 - `--no-sync` skips fsync.
 - `--compact-every N` sets how many edits a board keeps before it is snapshotted (default 10,000; 0 keeps all history).
+- `--reclaim-space` shrinks the SQLite file after compaction, at some cost in tail latency. It applies when the file is created.
 - `--redis redis://...` stores boards in Redis so several servers can share them. Try `docker compose up --build`, then open :8081 and :8082 side by side.
 - `/metrics` exposes Prometheus counters, and `/api/rooms/<board>` returns per-board stats.
 

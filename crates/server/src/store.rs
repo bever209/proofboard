@@ -40,7 +40,15 @@ impl Store {
     }
 
     pub fn sqlite(path: &str, durable: bool) -> Result<Self> {
-        Ok(Store::Sqlite(SqliteStore::open(path, durable)?))
+        Self::sqlite_with(path, durable, false)
+    }
+
+    /// `reclaim`: shrink the file after compaction (incremental vacuum).
+    /// Costs about 15 ms of p99 commit latency under heavy load, because
+    /// SQLite then maintains extra pointer-map pages on every write; without
+    /// it, freed pages are reused and the file stays at its high-water mark.
+    pub fn sqlite_with(path: &str, durable: bool, reclaim: bool) -> Result<Self> {
+        Ok(Store::Sqlite(SqliteStore::open(path, durable, reclaim)?))
     }
 
     pub async fn redis(url: &str) -> Result<Self> {
@@ -133,14 +141,16 @@ pub struct SqliteStore {
 }
 
 impl SqliteStore {
-    fn open(path: &str, durable: bool) -> Result<Self> {
+    fn open(path: &str, durable: bool, reclaim: bool) -> Result<Self> {
         let conn = rusqlite::Connection::open(path).with_context(|| format!("open {path}"))?;
         conn.execute_batch(&format!(
-            "PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=67108864;
+            "PRAGMA auto_vacuum={}; PRAGMA journal_mode=WAL; PRAGMA journal_size_limit=67108864;
              PRAGMA synchronous={}; PRAGMA fullfsync={};
              CREATE TABLE IF NOT EXISTS ops (n INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, data BLOB NOT NULL);
              CREATE INDEX IF NOT EXISTS ops_room ON ops(room, n);
              CREATE TABLE IF NOT EXISTS snapshots (room TEXT PRIMARY KEY, data BLOB NOT NULL);",
+            // Only takes effect on a new database file.
+            if reclaim { "INCREMENTAL" } else { "NONE" },
             if durable { "FULL" } else { "OFF" },
             // On macOS plain fsync can leave writes in the drive cache;
             // F_FULLFSYNC forces them to stable storage. Ignored elsewhere.
@@ -149,7 +159,7 @@ impl SqliteStore {
         let (tx, rx) = std::sync::mpsc::channel::<SqlReq>();
         std::thread::Builder::new()
             .name("sqlite-writer".into())
-            .spawn(move || writer(conn, rx))?;
+            .spawn(move || writer(conn, rx, reclaim))?;
         Ok(SqliteStore { tx })
     }
 
@@ -179,7 +189,7 @@ impl SqliteStore {
     }
 }
 
-fn writer(mut conn: rusqlite::Connection, rx: std::sync::mpsc::Receiver<SqlReq>) {
+fn writer(mut conn: rusqlite::Connection, rx: std::sync::mpsc::Receiver<SqlReq>, reclaim: bool) {
     while let Ok(first) = rx.recv() {
         // Take everything that queued up while the last commit was running
         // and commit it together: one fsync for many rooms' edits.
@@ -217,7 +227,7 @@ fn writer(mut conn: rusqlite::Connection, rx: std::sync::mpsc::Receiver<SqlReq>)
             SQLITE_TXNS.fetch_add(1, Relaxed);
             Ok(())
         })();
-        if result.is_ok() && batch.iter().any(|r| matches!(r, SqlReq::Snapshot(..))) {
+        if reclaim && result.is_ok() && batch.iter().any(|r| matches!(r, SqlReq::Snapshot(..))) {
             // Give the space compaction freed back to the file system. The
             // pragma frees pages as its result rows are stepped, so step them
             // all. A failure here costs disk space, never correctness.

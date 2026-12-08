@@ -288,7 +288,7 @@ async fn sqlite_compaction_bounds_history_and_survives_restart() {
     let db = db.to_str().unwrap();
     let want;
     {
-        let addr = start_compacting(Store::sqlite(db, true).unwrap(), 50).await;
+        let addr = start_compacting(Store::sqlite_with(db, true, true).unwrap(), 50).await;
         let mut a = Client::new(1);
         a.connect(addr, "big").await;
         let t = a.board.add_text(0.0, 0.0, "");
@@ -323,6 +323,27 @@ async fn sqlite_compaction_bounds_history_and_survives_restart() {
     let mut c = Client::new(3);
     c.connect(addr, "big").await;
     assert_eq!(c.elements(), want);
+}
+
+#[tokio::test]
+async fn without_reclaim_compaction_still_deletes_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pb.db");
+    let db = db.to_str().unwrap();
+    let addr = start_compacting(Store::sqlite(db, true).unwrap(), 50).await;
+    let mut a = Client::new(1);
+    a.connect(addr, "noreclaim").await;
+    for i in 0..200 {
+        a.board
+            .add_stroke(i as f32, 0.0, 0, 1.0, vec![0.0, 0.0, 1.0, 1.0]);
+        a.flush().await;
+    }
+    a.synced().await;
+    // Acks go out before compaction runs; a join is handled after it.
+    let mut b = Client::new(2);
+    b.connect(addr, "noreclaim").await;
+    assert_eq!(b.elements(), a.elements());
+    assert!(sqlite_rows(db, "ops") < 50);
 }
 
 #[tokio::test]

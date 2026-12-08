@@ -1,6 +1,6 @@
-{"compact_every":0,"db_bytes":39370752,"result":{"join_median_ms":111.7,"ops":502050,"upload_ops_per_sec":750890.0,"via_snapshot":false,"welcome_bytes":9299934}}
-{"compact_every":0,"db_bytes":39370752,"result":{"join_median_ms":107.5,"ops":502050,"upload_ops_per_sec":877189.0,"via_snapshot":false,"welcome_bytes":9299934}}
-{"compact_every":0,"db_bytes":39370752,"result":{"join_median_ms":99.8,"ops":502050,"upload_ops_per_sec":874768.0,"via_snapshot":false,"welcome_bytes":9299934}}
-{"compact_every":10000,"db_bytes":1671168,"result":{"join_median_ms":9.7,"ops":502050,"upload_ops_per_sec":785667.0,"via_snapshot":true,"welcome_bytes":1642614}}
-{"compact_every":10000,"db_bytes":1671168,"result":{"join_median_ms":9.1,"ops":502050,"upload_ops_per_sec":812494.0,"via_snapshot":true,"welcome_bytes":1642614}}
-{"compact_every":10000,"db_bytes":1671168,"result":{"join_median_ms":9.4,"ops":502050,"upload_ops_per_sec":708095.0,"via_snapshot":true,"welcome_bytes":1642614}}
+{"compact_every":0,"reclaim_space":false,"db_bytes":39321600,"result":{"join_median_ms":120.4,"ops":502050,"upload_ops_per_sec":950849.0,"via_snapshot":false,"welcome_bytes":9299934}}
+{"compact_every":0,"reclaim_space":false,"db_bytes":39321600,"result":{"join_median_ms":123.4,"ops":502050,"upload_ops_per_sec":924721.0,"via_snapshot":false,"welcome_bytes":9299934}}
+{"compact_every":10000,"reclaim_space":false,"db_bytes":27955200,"result":{"join_median_ms":12.4,"ops":502050,"upload_ops_per_sec":791192.0,"via_snapshot":true,"welcome_bytes":1642614}}
+{"compact_every":10000,"reclaim_space":false,"db_bytes":31977472,"result":{"join_median_ms":9.4,"ops":502050,"upload_ops_per_sec":878309.0,"via_snapshot":true,"welcome_bytes":1642614}}
+{"compact_every":10000,"reclaim_space":true,"db_bytes":1671168,"result":{"join_median_ms":11.2,"ops":502050,"upload_ops_per_sec":692849.0,"via_snapshot":true,"welcome_bytes":1642614}}
+{"compact_every":10000,"reclaim_space":true,"db_bytes":1671168,"result":{"join_median_ms":10.7,"ops":502050,"upload_ops_per_sec":817240.0,"via_snapshot":true,"welcome_bytes":1642614}}

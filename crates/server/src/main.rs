@@ -24,6 +24,10 @@ struct Args {
     /// all history and replays it to joining clients (no snapshots at all).
     #[arg(long, default_value_t = COMPACT_EVERY)]
     compact_every: usize,
+    /// Shrink the SQLite file after compaction. Costs some tail latency;
+    /// without it, freed space is reused instead. Set when creating the file.
+    #[arg(long)]
+    reclaim_space: bool,
     /// Built web app to serve (web/dist).
     #[arg(long, env = "PROOFBOARD_STATIC")]
     static_dir: Option<String>,
@@ -43,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
         (Store::redis(url).await?, "redis".to_string())
     } else {
         (
-            Store::sqlite(&a.db, !a.no_sync)?,
+            Store::sqlite_with(&a.db, !a.no_sync, a.reclaim_space)?,
             format!("sqlite {}", a.db),
         )
     };
