@@ -44,6 +44,134 @@ enum Cmd {
         json: bool,
     },
     Crdt,
+    /// Build one big board, then time how long a new user takes to join it.
+    Join {
+        #[arg(long, default_value = "ws://127.0.0.1:8080")]
+        url: String,
+        #[arg(long, default_value_t = 30_000)]
+        strokes: usize,
+        #[arg(long, default_value_t = 100_000)]
+        keystrokes: usize,
+        #[arg(long, default_value_t = 40_000)]
+        moves: usize,
+        #[arg(long, default_value_t = 5)]
+        joins: usize,
+    },
+}
+
+async fn connect_ws(
+    url: &str,
+    room: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+    tokio_tungstenite::connect_async(format!("{url}/ws/{room}"))
+        .await
+        .expect("connect")
+        .0
+}
+
+async fn join(url: String, strokes: usize, keystrokes: usize, moves: usize, joins: usize) {
+    let room = format!(
+        "join-{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    );
+    // Build the board offline in a local replica, then upload it in batches.
+    let mut d = Doc::new(77);
+    let mut rng = Rng(9);
+    let boxes: Vec<_> = (0..50)
+        .map(|i| d.add_text(i as f32 * 10.0, 0.0, "")[0].id())
+        .collect();
+    let mut ids = Vec::new();
+    for _ in 0..strokes {
+        let pts: Vec<f32> = (0..80).map(|_| rng.f() / 10.0).collect();
+        ids.push(d.add_stroke(rng.f(), rng.f(), 0, 2.0, &pts).id());
+    }
+    for i in 0..keystrokes {
+        let b = boxes[i % boxes.len()];
+        let len = d.element(b).unwrap().text().unwrap().chars().count();
+        if i % 10 == 9 && len > 0 {
+            d.edit_text(b, len - 1, 1, "");
+        } else {
+            d.edit_text(b, len, 0, "x");
+        }
+    }
+    for _ in 0..moves {
+        let id = ids[(rng.next() as usize) % ids.len()];
+        d.move_element(id, rng.f(), rng.f());
+    }
+    let total = d.log().len();
+    let mut ws = connect_ws(&url, &room).await;
+    let hello = ClientMsg::Hello {
+        session: 77,
+        vv: VersionVector::default(),
+        presence: Presence::default(),
+    };
+    ws.send(Message::Binary(encode(&hello).into()))
+        .await
+        .unwrap();
+    let _welcome = ws.next().await;
+    let t0 = Instant::now();
+    for chunk in d.log().chunks(500) {
+        ws.send(Message::Binary(
+            encode(&ClientMsg::Ops(chunk.to_vec())).into(),
+        ))
+        .await
+        .unwrap();
+    }
+    let want = d.version().get(77);
+    while let Some(Ok(Message::Binary(b))) = ws.next().await {
+        if let Ok(ServerMsg::Ack(vv)) = decode::<ServerMsg>(&b) {
+            if vv.get(77) >= want {
+                break;
+            }
+        }
+    }
+    let upload_s = t0.elapsed().as_secs_f64();
+    tokio::time::sleep(Duration::from_millis(500)).await; // let any compaction finish
+                                                          // Joins: a fresh client with nothing, until its replica matches.
+    let mut times = Vec::new();
+    let mut bytes = 0usize;
+    let mut via_snapshot = false;
+    for j in 0..joins {
+        let t = Instant::now();
+        let mut ws = connect_ws(&url, &room).await;
+        let hello = ClientMsg::Hello {
+            session: 1000 + j as u64,
+            vv: VersionVector::default(),
+            presence: Presence::default(),
+        };
+        ws.send(Message::Binary(encode(&hello).into()))
+            .await
+            .unwrap();
+        let Some(Ok(Message::Binary(b))) = ws.next().await else {
+            panic!("no welcome")
+        };
+        bytes = b.len();
+        let mut c = Doc::new(1000 + j as u64);
+        match decode::<ServerMsg>(&b).unwrap() {
+            ServerMsg::Welcome { snapshot, ops, .. } => {
+                via_snapshot = snapshot.is_some();
+                if let Some(s) = snapshot {
+                    c.rebase(s);
+                }
+                c.apply(ops);
+            }
+            _ => panic!("expected welcome"),
+        }
+        times.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(c.fingerprint(), d.fingerprint(), "joiner state differs");
+    }
+    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "{}",
+        serde_json::json!({
+            "ops": total, "upload_ops_per_sec": (total as f64 / upload_s).round(),
+            "join_median_ms": (times[times.len() / 2] * 10.0).round() / 10.0,
+            "welcome_bytes": bytes, "via_snapshot": via_snapshot,
+        })
+    );
 }
 
 struct Rng(u64);
@@ -347,5 +475,12 @@ async fn main() {
             json,
         } => sync(url, rooms, clients, rate, duration, points, json).await,
         Cmd::Crdt => crdt(),
+        Cmd::Join {
+            url,
+            strokes,
+            keystrokes,
+            moves,
+            joins,
+        } => join(url, strokes, keystrokes, moves, joins).await,
     }
 }

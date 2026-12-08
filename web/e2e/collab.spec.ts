@@ -139,3 +139,23 @@ test("other users' cursors and names show up", async ({ browser }) => {
   const name = await a.locator(".avatar.me").getAttribute("title");
   await expect(b.locator(".cursor span")).toHaveText(name!.replace(" (you)", ""));
 });
+
+test("a late joiner and an offline user catch up after the server compacts", async ({ browser }) => {
+  const r = room();
+  const a = await openBoard(browser, r);
+  const b = await openBoard(browser, r);
+  await status(b).click(); // B goes offline and draws
+  await drawStroke(b, 900, 600, 60, 20);
+  // A draws enough that the server snapshots and drops its history (every 50 ops).
+  for (let i = 0; i < 60; i++) await drawStroke(a, 40 + (i % 12) * 60, 100 + Math.floor(i / 12) * 60, 40, 10);
+  await expect(status(a)).toContainText("Saved");
+  // C was never here: it joins from the snapshot.
+  const c = await openBoard(browser, r);
+  await expect.poll(async () => (await els(c)).length).toBe(60);
+  // B's edits predate the snapshot's history: it rebases and uploads.
+  await status(b).click();
+  await expect(status(b)).toContainText("Saved");
+  for (const p of [a, b, c]) await expect.poll(async () => (await els(p)).length).toBe(61);
+  expect(await els(c)).toEqual(await els(a));
+  expect(await els(b)).toEqual(await els(a));
+});

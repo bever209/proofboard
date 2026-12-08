@@ -55,6 +55,26 @@ After that, local edits are sent as they happen. The server applies each batch a
 
 An op that can never apply, such as a text insert aimed at a stroke from a buggy client, is recorded as a no-op. Otherwise every later op from that replica would be stuck behind it. Every replica makes the same decision, so they still converge.
 
+## Snapshots and compaction
+
+Without compaction, a board's history only grows: every move, keystroke and undo stays forever, and a new user downloads and replays all of it. A board that someone has used for a semester could take seconds to open.
+
+A **snapshot** is the board's state at a version vector: every element, including tombstones and hidden elements, since undo and later inserts still need them. The server takes one after `--compact-every` edits (10,000 by default):
+
+1. It snapshots only committed state, with nothing waiting on missing dependencies. Edits are applied, then committed, before the check runs.
+2. It stores the snapshot and deletes the ops it covers in the same SQLite transaction, then gives the freed pages back to the file system (incremental vacuum).
+3. It drops the in-memory log. The document remembers the snapshot's version vector as its `base`.
+
+On Hello, the server compares the client's version vector with `base`. If the client has everything up to the snapshot, it gets ops as before. If not (a new user, or one who was offline across a compaction), or if it is missing more than 2,000 ops, it gets the snapshot.
+
+The interesting case is a client with **offline edits** that predate the snapshot's history. It can't just replace its state with the server's, or it would lose them. Instead it **rebases**: take the server's snapshot, then re-apply every op in its own log that the snapshot's version vector doesn't cover, then upload them as usual. For this to lose nothing, a client's log must keep at least every op the server might not have. So clients only trim log entries the server has acknowledged.
+
+Browsers save to IndexedDB the same way: a snapshot plus the unacknowledged ops. Local storage stays the size of the board, and a reloaded tab (with a new session id) still uploads what an earlier tab never sent.
+
+**With Redis**, a snapshot is stored with the last stream entry it covers, and the stream is trimmed up to that entry. Two servers can compact the same board at about the same time, and a stale snapshot must never replace a newer one: the entries the newer one trimmed would be gone. So a Lua script does the compare, store and trim atomically, and stores only a snapshot that covers more of the stream than the current one.
+
+**A bug the tests caught:** SQLite's `incremental_vacuum` frees one page each time its result is stepped. My first version stepped it once through `execute_batch`, so compaction deleted the rows but left the file as large as before. The fix steps every row, and the SQLite test now checks that no free pages remain. I confirmed that check fails on the old code.
+
 ## The server
 
 Each board is an actor: a tokio task that owns that board's CRDT replica and its connections. All messages for a board go through its queue in order, so the hot path has no locks.
@@ -77,7 +97,7 @@ Any server can host any board, with no routing or ownership to manage. This is t
 
 ## What I'd do next
 
-- **Compaction.** Snapshot a board's state and drop old ops and tombstones once every replica has acknowledged them. Today the op log only grows.
+- **Tombstone collection.** Snapshots drop history, but deleted characters stay in the text CRDT forever, because an offline client might still insert next to one. Collecting them safely needs to know that every replica has moved past them.
 - **Rooms with access control.** Today anyone with the link can edit.
 - **A rope or B-tree under RGA,** for long text.
 - **Pen pressure,** and shape recognition for circles and arrows.

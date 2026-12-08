@@ -43,14 +43,21 @@ struct Conn {
 pub struct Rooms {
     pub store: Arc<Store>,
     pub metrics: Arc<Metrics>,
+    /// Snapshot a board and drop its op history after this many ops (0 = never).
+    pub compact_every: usize,
     map: Mutex<HashMap<String, mpsc::UnboundedSender<RoomMsg>>>,
 }
 
+/// A joining client missing more ops than this gets a snapshot instead:
+/// loading state is much faster than replaying history.
+const SNAPSHOT_IF_MISSING: usize = 2_000;
+
 impl Rooms {
-    pub fn new(store: Arc<Store>, metrics: Arc<Metrics>) -> Arc<Self> {
+    pub fn new(store: Arc<Store>, metrics: Arc<Metrics>, compact_every: usize) -> Arc<Self> {
         Arc::new(Rooms {
             store,
             metrics,
+            compact_every,
             map: Mutex::new(HashMap::new()),
         })
     }
@@ -83,6 +90,8 @@ struct Room {
     doc: Doc,
     conns: HashMap<u64, Conn>,
     rooms: Arc<Rooms>,
+    /// Last Redis stream entry applied (Redis mode).
+    cursor: String,
 }
 
 impl Room {
@@ -140,15 +149,28 @@ impl Room {
             .values()
             .filter_map(|c| c.session.map(|s| (s, c.presence.clone())))
             .collect();
-        let ops = self.doc.ops_since(&vv);
-        self.rooms
-            .metrics
-            .ops_out
-            .fetch_add(ops.len() as u64, Relaxed);
-        let welcome = ServerMsg::Welcome {
-            vv: self.doc.version().clone(),
-            ops,
-            peers,
+        let m = &self.rooms.metrics;
+        let welcome = match self.doc.ops_since(&vv) {
+            // compact_every = 0 keeps the original behavior: always replay history.
+            Some(ops) if ops.len() <= SNAPSHOT_IF_MISSING || self.rooms.compact_every == 0 => {
+                m.ops_out.fetch_add(ops.len() as u64, Relaxed);
+                ServerMsg::Welcome {
+                    vv: self.doc.version().clone(),
+                    snapshot: None,
+                    ops,
+                    peers,
+                }
+            }
+            // Far behind, or what it lacks was compacted away.
+            _ => {
+                m.snapshot_welcomes.fetch_add(1, Relaxed);
+                ServerMsg::Welcome {
+                    vv: self.doc.version().clone(),
+                    snapshot: Some(self.doc.snapshot()),
+                    ops: vec![],
+                    peers,
+                }
+            }
         };
         if let Some(c) = self.conns.get_mut(&conn) {
             c.session = Some(session);
@@ -218,12 +240,40 @@ impl Room {
         for conn in senders {
             self.send_to(conn, &ack);
         }
+        self.maybe_compact().await
+    }
+
+    /// Once the history is long, store a snapshot and drop the ops it
+    /// covers, both on disk and in memory. Only committed state is in the
+    /// doc at this point (ops are applied, then committed, before we get
+    /// here), and nothing may be waiting on missing dependencies.
+    async fn maybe_compact(&mut self) -> bool {
+        let every = self.rooms.compact_every;
+        if every == 0 || self.doc.log().len() < every || self.doc.pending_len() > 0 {
+            return true;
+        }
+        let t = Instant::now();
+        let snap = self.doc.snapshot();
+        if let Err(e) = self
+            .rooms
+            .store
+            .save_snapshot(&self.name, &snap, &self.cursor)
+            .await
+        {
+            // Keep the history; a later attempt may succeed.
+            tracing::warn!(room = %self.name, "snapshot failed: {e:#}");
+            return true;
+        }
+        let ops = self.doc.log().len();
+        self.doc.compact();
+        self.rooms.metrics.snapshots.fetch_add(1, Relaxed);
+        tracing::info!(room = %self.name, ops, elements = snap.elements.len(), ms = t.elapsed().as_millis() as u64, "compacted");
         true
     }
 }
 
 async fn run(rooms: Arc<Rooms>, name: String, mut rx: mpsc::UnboundedReceiver<RoomMsg>) {
-    let (ops, cursor) = match rooms.store.load(&name).await {
+    let loaded = match rooms.store.load(&name).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(room = %name, "load failed: {e:#}");
@@ -232,14 +282,18 @@ async fn run(rooms: Arc<Rooms>, name: String, mut rx: mpsc::UnboundedReceiver<Ro
             return;
         }
     };
-    let mut doc = Doc::new(0);
-    doc.apply(ops);
-    let mut remote = rooms.store.tail(&name, cursor);
+    let mut doc = match loaded.snapshot {
+        Some(snap) => Doc::from_snapshot(0, snap, vec![]),
+        None => Doc::new(0),
+    };
+    doc.apply(loaded.ops);
+    let mut remote = rooms.store.tail(&name, loaded.cursor.clone());
     let mut room = Room {
         name: name.clone(),
         doc,
         conns: HashMap::new(),
         rooms: rooms.clone(),
+        cursor: loaded.cursor,
     };
     tracing::info!(room = %name, ops = room.doc.log().len(), "room loaded");
 
@@ -253,11 +307,13 @@ async fn run(rooms: Arc<Rooms>, name: String, mut rx: mpsc::UnboundedReceiver<Ro
                 m = rx.recv() => match m { Some(m) => m, None => break },
                 r = async { match remote.as_mut() { Some(t) => t.recv().await, None => std::future::pending().await } } => {
                     match r {
-                        Some(Remote::Ops(ops)) => {
+                        Some(Remote::Ops(ops, cursor)) => {
                             let new = room.doc.apply(ops);
+                            room.cursor = cursor;
                             if !new.is_empty() {
                                 room.broadcast(&ServerMsg::Ops(new), None);
                             }
+                            room.maybe_compact().await;
                         }
                         Some(Remote::Presence(msg)) => room.broadcast(&msg, None),
                         None => remote = None,

@@ -30,6 +30,8 @@ pub struct Metrics {
     pub commits: AtomicU64,
     pub commit_micros: AtomicU64,
     pub slow_drops: AtomicU64,
+    pub snapshots: AtomicU64,
+    pub snapshot_welcomes: AtomicU64,
     pub bad_messages: AtomicU64,
     next_conn: AtomicU64,
 }
@@ -106,6 +108,18 @@ impl Metrics {
                 store::SQLITE_TXNS.load(Relaxed),
             ),
             g(
+                "snapshots_total",
+                "Board snapshots stored (history compacted).",
+                "counter",
+                c.snapshots.load(Relaxed),
+            ),
+            g(
+                "snapshot_welcomes_total",
+                "Joins served with a snapshot instead of ops.",
+                "counter",
+                c.snapshot_welcomes.load(Relaxed),
+            ),
+            g(
                 "slow_client_drops_total",
                 "Connections dropped for falling behind.",
                 "counter",
@@ -137,10 +151,17 @@ pub fn valid_room(name: &str) -> bool {
 /// Largest message accepted from a client (a big paste or a long offline session).
 pub const MAX_MESSAGE: usize = 8 << 20;
 
+/// Default history length before a board is snapshotted and compacted.
+pub const COMPACT_EVERY: usize = 10_000;
+
 pub fn router(store: Store, static_dir: Option<&str>) -> Router {
+    router_with(store, static_dir, COMPACT_EVERY)
+}
+
+pub fn router_with(store: Store, static_dir: Option<&str>, compact_every: usize) -> Router {
     let metrics = Arc::new(Metrics::default());
     let state = AppState {
-        rooms: Rooms::new(Arc::new(store), metrics),
+        rooms: Rooms::new(Arc::new(store), metrics, compact_every),
     };
     let mut app = Router::new()
         .route("/ws/{room}", get(ws_handler))

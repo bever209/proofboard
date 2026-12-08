@@ -1,5 +1,5 @@
 use clap::Parser;
-use proofboard_server::{router, serve, store::Store};
+use proofboard_server::{router_with, serve, store::Store, COMPACT_EVERY};
 
 /// Proofboard sync server.
 #[derive(Parser)]
@@ -20,6 +20,10 @@ struct Args {
     /// Skip fsync in SQLite. Faster, but a power cut can lose recent edits.
     #[arg(long)]
     no_sync: bool,
+    /// Snapshot a board and drop its op history every this many ops. 0 keeps
+    /// all history and replays it to joining clients (no snapshots at all).
+    #[arg(long, default_value_t = COMPACT_EVERY)]
+    compact_every: usize,
     /// Built web app to serve (web/dist).
     #[arg(long, env = "PROOFBOARD_STATIC")]
     static_dir: Option<String>,
@@ -43,7 +47,11 @@ async fn main() -> anyhow::Result<()> {
             format!("sqlite {}", a.db),
         )
     };
-    let (addr, h) = serve(&a.addr, router(store, a.static_dir.as_deref())).await?;
+    let (addr, h) = serve(
+        &a.addr,
+        router_with(store, a.static_dir.as_deref(), a.compact_every),
+    )
+    .await?;
     tracing::info!("proofboard listening on http://{addr} (storage: {what})");
     h.await?;
     Ok(())

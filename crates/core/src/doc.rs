@@ -124,6 +124,16 @@ enum Readiness {
     Invalid,
 }
 
+/// The full state of a board at some version, without its history.
+/// Loading one is much faster than replaying every op, and lets the server
+/// delete the ops it covers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub vv: VersionVector,
+    pub clock: u64,
+    pub elements: Vec<Element>,
+}
+
 /// A board replica.
 #[derive(Clone, Debug)]
 pub struct Doc {
@@ -132,7 +142,11 @@ pub struct Doc {
     clock: u64,
     vv: VersionVector,
     elements: BTreeMap<Id, Element>,
-    /// Every applied op, in the order applied (a causal order).
+    /// What the starting snapshot covered (empty if none). The server's log
+    /// holds exactly the ops applied since; a client's log holds at least
+    /// every op it may still need to upload.
+    base: VersionVector,
+    /// Applied ops, in the order applied (a causal order). See `base`.
     log: Vec<Op>,
     /// Ops received before their dependencies.
     pending: Vec<Op>,
@@ -146,9 +160,69 @@ impl Doc {
             clock: 0,
             vv: VersionVector::default(),
             elements: BTreeMap::new(),
+            base: VersionVector::default(),
             log: Vec::new(),
             pending: Vec::new(),
         }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            vv: self.vv.clone(),
+            clock: self.clock,
+            elements: self.elements.values().cloned().collect(),
+        }
+    }
+
+    /// Start from a snapshot. `log` lists ops already reflected in the
+    /// snapshot that this replica should still keep (a client's unsynced
+    /// ops when restoring from local storage); usually empty.
+    pub fn from_snapshot(replica: u64, snap: Snapshot, log: Vec<Op>) -> Self {
+        let seq = snap.vv.get(replica);
+        Doc {
+            replica,
+            seq,
+            clock: snap.clock,
+            base: snap.vv.clone(),
+            vv: snap.vv,
+            elements: snap.elements.into_iter().map(|e| (e.id, e)).collect(),
+            log,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Forget history: everything applied so far is now covered by a
+    /// snapshot (which the caller has stored).
+    pub fn compact(&mut self) {
+        self.base = self.vv.clone();
+        self.log.clear();
+    }
+
+    /// Drop log entries a replica at `vv` already has (a client calls this
+    /// with what the server has acknowledged).
+    pub fn trim_log(&mut self, vv: &VersionVector) {
+        self.log.retain(|o| o.seq > vv.get(o.replica));
+    }
+
+    /// Replace this replica's state with `snap` (newer state from the
+    /// server), then re-apply every op of ours the snapshot doesn't
+    /// include, such as edits made offline. Nothing in our log is lost.
+    pub fn rebase(&mut self, snap: Snapshot) {
+        let keep: Vec<Op> = self
+            .log
+            .iter()
+            .chain(&self.pending)
+            .filter(|o| o.seq > snap.vv.get(o.replica))
+            .cloned()
+            .collect();
+        let seq = self.seq;
+        *self = Doc::from_snapshot(self.replica, snap, Vec::new());
+        self.seq = self.seq.max(seq);
+        self.apply(keep);
+    }
+
+    pub fn base(&self) -> &VersionVector {
+        &self.base
     }
 
     pub fn replica(&self) -> u64 {
@@ -171,8 +245,15 @@ impl Doc {
         self.elements.get(&id)
     }
 
-    /// Ops this replica has that a replica at `vv` is missing, in causal order.
-    pub fn ops_since(&self, vv: &VersionVector) -> Vec<Op> {
+    /// Ops a replica at `vv` is missing, in causal order, or `None` if
+    /// some of them were compacted away (send a snapshot instead).
+    pub fn ops_since(&self, vv: &VersionVector) -> Option<Vec<Op>> {
+        vv.dominates(&self.base).then(|| self.log_since(vv))
+    }
+
+    /// Ops in our log that a replica at `vv` is missing (what a client
+    /// uploads; it never needs the compacted part).
+    pub fn log_since(&self, vv: &VersionVector) -> Vec<Op> {
         self.log
             .iter()
             .filter(|o| o.seq > vv.get(o.replica))

@@ -15,7 +15,7 @@ pub mod protocol;
 pub mod rga;
 pub mod stroke;
 
-pub use doc::{Doc, Element, ElementKind, Lww, Op, OpKind};
+pub use doc::{Doc, Element, ElementKind, Lww, Op, OpKind, Snapshot};
 pub use ids::{Id, VersionVector};
 pub use protocol::{decode, encode, ClientMsg, Presence, ServerMsg};
 pub use rga::Rga;

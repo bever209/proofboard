@@ -7,7 +7,7 @@
 //! server is missing (for example edits made offline). After that, ops
 //! stream both ways as they happen.
 
-use crate::doc::Op;
+use crate::doc::{Op, Snapshot};
 use crate::ids::VersionVector;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -36,8 +36,11 @@ pub enum ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ServerMsg {
     /// Reply to Hello: what the client is missing, and what the server has.
+    /// When the client is far behind (or the ops it lacks were compacted
+    /// away), `snapshot` carries the board state and `ops` is empty.
     Welcome {
         vv: VersionVector,
+        snapshot: Option<Snapshot>,
         ops: Vec<Op>,
         peers: Vec<(u64, Presence)>,
     },

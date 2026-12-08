@@ -6,7 +6,8 @@
 //! messages to `receive()`.
 
 use proofboard_core::{
-    decode, encode, stroke, ClientMsg, Doc, ElementKind, Id, Op, Presence, ServerMsg, VersionVector,
+    decode, encode, stroke, ClientMsg, Doc, ElementKind, Id, Op, Presence, ServerMsg, Snapshot,
+    VersionVector,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, VecDeque};
@@ -85,16 +86,25 @@ impl Board {
     }
 
     /// Restore ops saved by `save()` (from IndexedDB).
+    /// Restore what `save()` stored (from IndexedDB): the board state plus
+    /// the ops the server hadn't confirmed, which are uploaded on connect.
     pub fn load(&mut self, bytes: &[u8]) -> Result<(), JsError> {
-        let ops: Vec<Op> = decode(bytes).map_err(|e| JsError::new(&e.to_string()))?;
-        if !self.doc.apply(ops).is_empty() {
-            self.revision += 1;
+        match decode::<(Snapshot, Vec<Op>)>(bytes) {
+            Ok((snap, unsynced)) => self.doc = Doc::from_snapshot(self.session, snap, unsynced),
+            Err(_) => {
+                // Older format: the full op log.
+                let ops: Vec<Op> = decode(bytes).map_err(|e| JsError::new(&e.to_string()))?;
+                self.doc.apply(ops);
+            }
         }
+        self.revision += 1;
         Ok(())
     }
 
+    /// State, not history: a snapshot plus only the ops the server has not
+    /// confirmed, so local storage stays the size of the board.
     pub fn save(&self) -> Vec<u8> {
-        encode(&self.doc.log().to_vec())
+        encode(&(self.doc.snapshot(), self.doc.log_since(&self.server_vv)))
     }
 
     /// Changes whenever the visible board does, so the UI can skip re-renders.
@@ -132,12 +142,23 @@ impl Board {
         let msg: ServerMsg = decode(bytes).map_err(|e| JsError::new(&e.to_string()))?;
         let mut ev = Events::default();
         match msg {
-            ServerMsg::Welcome { vv, ops, peers } => {
-                ev.changed = !self.doc.apply(ops).is_empty();
+            ServerMsg::Welcome {
+                vv,
+                snapshot,
+                ops,
+                peers,
+            } => {
+                if let Some(snap) = snapshot {
+                    // Far behind: take the server's state and re-apply our
+                    // own unconfirmed edits on top.
+                    self.doc.rebase(snap);
+                    ev.changed = true;
+                }
+                ev.changed |= !self.doc.apply(ops).is_empty();
                 self.server_vv = vv;
                 // Upload whatever the server lacks: offline edits, or edits
                 // from earlier sessions that never made it.
-                let missing = self.doc.ops_since(&self.server_vv);
+                let missing = self.doc.log_since(&self.server_vv);
                 if !missing.is_empty() {
                     self.outbox.push_back(encode(&ClientMsg::Ops(missing)));
                 }
@@ -156,7 +177,13 @@ impl Board {
                 }
                 ev.changed = !self.doc.apply(ops).is_empty();
             }
-            ServerMsg::Ack(vv) => self.server_vv.merge(&vv),
+            ServerMsg::Ack(vv) => {
+                self.server_vv.merge(&vv);
+                // The server has these now; we never need to upload them.
+                if self.doc.log().len() > 512 {
+                    self.doc.trim_log(&self.server_vv);
+                }
+            }
             ServerMsg::Presence { session, presence } => {
                 if session != self.session {
                     self.peers.insert(session, presence);

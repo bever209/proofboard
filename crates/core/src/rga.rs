@@ -17,7 +17,9 @@
 
 use crate::ids::Id;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+const NONE: usize = usize::MAX;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -26,15 +28,37 @@ pub struct Node {
     pub deleted: bool,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// The caches are atomics (relaxed; only ever touched by one thread at a
+/// time) rather than `Cell`s so a document can be shared by reference
+/// across threads, e.g. inside a message being sent.
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Rga {
     nodes: Vec<Node>,
     visible: usize,
     #[serde(skip)]
-    hint: Cell<usize>,
-    /// `(v, p)`: the node at position `p` is the `v`-th visible one.
+    hint: AtomicUsize,
+    /// The node at position `cur_pos` is the `cur_vis`-th visible one
+    /// (`NONE` when unknown).
+    #[serde(skip, default = "none")]
+    cur_vis: AtomicUsize,
     #[serde(skip)]
-    cursor: Cell<Option<(usize, usize)>>,
+    cur_pos: AtomicUsize,
+}
+
+fn none() -> AtomicUsize {
+    AtomicUsize::new(NONE)
+}
+
+impl Clone for Rga {
+    fn clone(&self) -> Self {
+        Rga {
+            nodes: self.nodes.clone(),
+            visible: self.visible,
+            hint: AtomicUsize::new(self.hint.load(Relaxed)),
+            cur_vis: AtomicUsize::new(self.cur_vis.load(Relaxed)),
+            cur_pos: AtomicUsize::new(self.cur_pos.load(Relaxed)),
+        }
+    }
 }
 
 impl PartialEq for Rga {
@@ -45,7 +69,21 @@ impl PartialEq for Rga {
 
 impl Rga {
     pub fn new() -> Self {
-        Self::default()
+        Rga {
+            cur_vis: none(),
+            ..Default::default()
+        }
+    }
+
+    fn cursor(&self) -> Option<(usize, usize)> {
+        let v = self.cur_vis.load(Relaxed);
+        (v != NONE).then(|| (v, self.cur_pos.load(Relaxed)))
+    }
+
+    fn set_cursor(&self, c: Option<(usize, usize)>) {
+        let (v, p) = c.unwrap_or((NONE, 0));
+        self.cur_vis.store(v, Relaxed);
+        self.cur_pos.store(p, Relaxed);
     }
 
     fn find(&self, id: Id) -> Option<usize> {
@@ -53,15 +91,15 @@ impl Rga {
         if n == 0 {
             return None;
         }
-        let h = self.hint.get().min(n - 1);
+        let h = self.hint.load(Relaxed).min(n - 1);
         for k in [h, h + 1, h.wrapping_sub(1), h + 2] {
             if k < n && self.nodes[k].id == id {
-                self.hint.set(k);
+                self.hint.store(k, Relaxed);
                 return Some(k);
             }
         }
         let k = self.nodes.iter().position(|x| x.id == id)?;
-        self.hint.set(k);
+        self.hint.store(k, Relaxed);
         Some(k)
     }
 
@@ -83,7 +121,7 @@ impl Rga {
         if v >= self.visible {
             return None;
         }
-        let (mut cv, mut p) = match self.cursor.get() {
+        let (mut cv, mut p) = match self.cursor() {
             Some((cv, cp)) if cv <= v => (cv, cp),
             _ => {
                 let p = self.nodes.iter().position(|n| !n.deleted)?;
@@ -96,7 +134,7 @@ impl Rga {
                 cv += 1;
             }
         }
-        self.cursor.set(Some((cv, p)));
+        self.set_cursor(Some((cv, p)));
         Some(p)
     }
 
@@ -142,12 +180,12 @@ impl Rga {
             );
             self.visible += 1;
             // Keep the cursor pointing at the same node.
-            if let Some((cv, cp)) = self.cursor.get() {
+            if let Some((cv, cp)) = self.cursor() {
                 if pos <= cp {
-                    self.cursor.set(Some((cv + 1, cp + 1)));
+                    self.set_cursor(Some((cv + 1, cp + 1)));
                 }
             }
-            self.hint.set(pos);
+            self.hint.store(pos, Relaxed);
             pos += 1;
         }
     }
@@ -159,11 +197,11 @@ impl Rga {
         }
         self.nodes[i].deleted = true;
         self.visible -= 1;
-        if let Some((cv, cp)) = self.cursor.get() {
+        if let Some((cv, cp)) = self.cursor() {
             if i < cp {
-                self.cursor.set(Some((cv - 1, cp)));
+                self.set_cursor(Some((cv - 1, cp)));
             } else if i == cp {
-                self.cursor.set(None);
+                self.set_cursor(None);
             }
         }
     }

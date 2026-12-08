@@ -28,6 +28,7 @@ The core is a **CRDT** (conflict-free replicated data type) that I wrote in **Ru
 - **Text inside a LaTeX box** is an RGA sequence CRDT, so two people typing in the same formula interleave correctly instead of overwriting each other.
 - **Sync** uses version vectors. On connect, the client says what it has, the server sends what it's missing, and the client uploads what the server is missing, such as everything done offline. After that, ops stream both ways.
 - **Offline** support comes from two pieces. Every op is kept in IndexedDB, and a service worker caches the app, so a board opens and stays editable with no network.
+- **Compaction.** After 10,000 edits, a board's server saves a snapshot of the state and deletes the history it covers, both on disk and in memory. New users join from the snapshot instead of replaying every edit ever made. A user who was offline across a compaction gets the snapshot too, and their offline edits are re-applied on top of it, so nothing is lost. Browsers save the same way: a snapshot plus only the edits the server hasn't confirmed.
 - **Storage** is pluggable. A single server uses SQLite, with one writer thread that commits edits from every board together. Several servers share boards through Redis: each board is a Redis Stream that is both the durable log and the fan-out channel, and cursors go over pub/sub.
 
 ## Results
@@ -49,6 +50,17 @@ Zero errors in every run.
 - **Why latency stays flat:** one full flush to disk takes about 15 ms on this machine, which is where the latency floor comes from. The latency barely moves as the load grows 8x, because group commit packs about **100 edits into each flush**.
 - **The cost of real durability:** with the plain `fsync` most setups use on macOS, the same workload has p50 latency under 1 ms. The difference is the cost of making sure an acknowledged stroke survives a power cut.
 
+**Joining a board with a long history** (`proofboard-loadtest join`):
+- **Setup:** one board with 502,050 edits (2,000 strokes, 200,000 keystrokes in 50 LaTeX boxes, 300,000 moves), then a fresh user joins. The median of 5 joins, repeated in 3 runs, is in [`join.jsonl`](docs/bench/join.jsonl).
+
+| | history only (`--compact-every 0`) | with snapshots (default) |
+|---|---|---|
+| Time for a new user to join | 100 to 112 ms | 9 to 10 ms (about 11x faster) |
+| Data sent to them | 9.3 MB | 1.6 MB |
+| SQLite file on disk | 39.4 MB | 1.7 MB (23x smaller) |
+
+On boards that are mostly pen strokes, the gain is smaller (81 to 28 ms in my test), because a stroke's points are state, not history.
+
 **CRDT** (`proofboard-loadtest crdt`):
 
 | | |
@@ -68,8 +80,9 @@ Typing started at 8,300 ops/s. Two caches in the sequence CRDT took it past 7 mi
 | Convergence | Property-based tests ([proptest](https://github.com/proptest-rs/proptest)) with 2 to 4 replicas making random concurrent edits and exchanging ops in random order, with duplicates and delays. Every replica must end in the identical state. Runs 400 cases locally and 2,000 in CI. |
 | The tests can fail | Deliberately breaking the RGA ordering rule, the last-writer-wins comparison, or the position cache makes the property tests fail. I checked each one. |
 | Text | Random edit sequences must match a plain `String` receiving the same edits. |
-| Server | Real server and real WebSockets, driven by the same client code the browser runs (compiled natively): sync, offline merge, late joiners, SQLite restart, uploads from a closed tab's local copy, malformed input, and two servers sharing a board through Redis (in CI). |
-| Browser | [Playwright](https://playwright.dev) drives two separate browser sessions with mouse and keyboard: live strokes and LaTeX, two people typing in the same formula at once, offline edits merging, reload from IndexedDB, undo/redo/move/erase, cursors. All 6 pass repeatedly (30/30 in a 5x run). |
+| Compaction | A property test models the real setup: one server and several clients. The server compacts at random moments while clients go offline, edit, reload from local storage under new session ids, and catch up through ops or snapshots. Nothing may be lost and everyone must converge. Breaking the rebase step, or letting the server serve history it already deleted, makes it fail. |
+| Server | Real server and real WebSockets, driven by the same client code the browser runs (compiled natively): sync, offline merge, late joiners, SQLite restart, compaction (history really deleted and the file really shrunk, restart from a snapshot, an offline user rejoining after compaction, Redis stream trimming across three servers), uploads from a closed tab's local copy, malformed input, and two servers sharing a board through Redis (in CI). |
+| Browser | [Playwright](https://playwright.dev) drives two separate browser sessions with mouse and keyboard: live strokes and LaTeX, two people typing in the same formula at once, offline edits merging, reload from IndexedDB, undo/redo/move/erase, cursors, and a late joiner plus an offline user catching up after the server compacts. All 7 pass repeatedly (21/21 in a 3x run). |
 | Web logic | Vitest unit tests for text diffing (in code points, not UTF-16), hit testing and the camera. |
 
 CI runs formatting, Clippy with warnings as errors, all of the above (with a real Redis service), and a Docker build plus a smoke test.
@@ -90,6 +103,7 @@ Development with hot reload: run the server, then `cd web && npm run dev` (it pr
 Other modes:
 - `--memory` keeps nothing on disk.
 - `--no-sync` skips fsync.
+- `--compact-every N` sets how many edits a board keeps before it is snapshotted (default 10,000; 0 keeps all history).
 - `--redis redis://...` stores boards in Redis so several servers can share them. Try `docker compose up --build`, then open :8081 and :8082 side by side.
 - `/metrics` exposes Prometheus counters, and `/api/rooms/<board>` returns per-board stats.
 

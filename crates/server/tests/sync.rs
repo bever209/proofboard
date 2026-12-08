@@ -264,3 +264,136 @@ async fn two_servers_share_a_board_through_redis() {
     c.connect(s3, &room).await;
     assert_eq!(c.elements(), a.elements());
 }
+
+async fn start_compacting(store: Store, every: usize) -> SocketAddr {
+    serve(
+        "127.0.0.1:0",
+        proofboard_server::router_with(store, None, every),
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+fn sqlite_rows(db: &str, table: &str) -> i64 {
+    let c = rusqlite::Connection::open(db).unwrap();
+    c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn sqlite_compaction_bounds_history_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pb.db");
+    let db = db.to_str().unwrap();
+    let want;
+    {
+        let addr = start_compacting(Store::sqlite(db, true).unwrap(), 50).await;
+        let mut a = Client::new(1);
+        a.connect(addr, "big").await;
+        let t = a.board.add_text(0.0, 0.0, "");
+        for i in 0..300 {
+            a.board
+                .add_stroke(i as f32, 0.0, 0, 1.0, vec![0.0, 0.0, 1.0, 1.0]);
+            if i % 3 == 0 {
+                a.board.edit_text(&t, i / 3, 0, "x").unwrap();
+            }
+            a.flush().await;
+        }
+        a.synced().await;
+        want = a.elements();
+        // A new client joins through a snapshot and sees everything.
+        let mut b = Client::new(2);
+        b.connect(addr, "big").await;
+        assert_eq!(b.elements(), want);
+    }
+    let ops_rows = sqlite_rows(db, "ops");
+    assert!(
+        ops_rows < 50,
+        "history not compacted: {ops_rows} op rows left"
+    );
+    assert_eq!(sqlite_rows(db, "snapshots"), 1);
+    let free: i64 = rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(free, 0, "compaction left free pages (vacuum not running)");
+    // Restart: snapshot + remaining ops rebuild the same board.
+    let addr = start(Store::sqlite(db, true).unwrap()).await;
+    let mut c = Client::new(3);
+    c.connect(addr, "big").await;
+    assert_eq!(c.elements(), want);
+}
+
+#[tokio::test]
+async fn offline_client_catches_up_after_compaction() {
+    let addr = start_compacting(Store::memory(), 40).await;
+    let (mut a, mut b) = (Client::new(1), Client::new(2));
+    a.connect(addr, "gap").await;
+    b.connect(addr, "gap").await;
+    let t = a.board.add_text(0.0, 0.0, "x");
+    a.synced().await;
+    b.until(|b| b.elements_json().contains("\"x\"")).await;
+    a.disconnect();
+    a.board.edit_text(&t, 1, 0, "^2").unwrap(); // offline edit
+                                                // B makes enough edits that the server compacts away what A lacks.
+    for i in 0..120 {
+        b.board
+            .add_stroke(i as f32, 1.0, 0, 1.0, vec![0.0, 0.0, 2.0, 2.0]);
+        b.flush().await;
+    }
+    b.board.edit_text(&t, 0, 0, "y = ").unwrap();
+    b.synced().await;
+    a.connect(addr, "gap").await; // gets a snapshot, rebases, uploads "^2"
+    a.synced().await;
+    a.until(|a| a.elements_json().contains("y = x^2")).await;
+    b.until(|b| b.elements_json().contains("y = x^2")).await;
+    assert_eq!(a.elements(), b.elements());
+    assert_eq!(a.elements().matches("stroke").count(), 120);
+}
+
+#[tokio::test]
+async fn redis_compaction_trims_the_stream() {
+    let Ok(url) = std::env::var("REDIS_URL") else {
+        assert!(
+            std::env::var("PROOFBOARD_REQUIRE_REDIS").is_err(),
+            "REDIS_URL is required"
+        );
+        eprintln!("REDIS_URL not set; skipping");
+        return;
+    };
+    let room = format!("redis-compact-{}", std::process::id());
+    let s1 = start_compacting(Store::redis(&url).await.unwrap(), 30).await;
+    let s2 = start_compacting(Store::redis(&url).await.unwrap(), 30).await;
+    let (mut a, mut b) = (Client::new(1), Client::new(2));
+    a.connect(s1, &room).await;
+    b.connect(s2, &room).await;
+    for i in 0..100 {
+        a.board
+            .add_stroke(i as f32, 0.0, 0, 1.0, vec![0.0, 0.0, 1.0, 1.0]);
+        b.board
+            .add_stroke(i as f32, 9.0, 0, 1.0, vec![0.0, 0.0, 1.0, 1.0]);
+        a.flush().await;
+        b.flush().await;
+    }
+    a.synced().await;
+    b.synced().await;
+    a.until(|x| x.elements_json().matches("stroke").count() == 200)
+        .await;
+    b.until(|x| x.elements_json().matches("stroke").count() == 200)
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let client = redis::Client::open(url.as_str()).unwrap();
+    let mut c = client.get_multiplexed_async_connection().await.unwrap();
+    let len: i64 = redis::cmd("XLEN")
+        .arg(format!("pb:ops:{room}"))
+        .query_async(&mut c)
+        .await
+        .unwrap();
+    assert!(len < 200, "stream not trimmed: {len} entries");
+    // A server starting now loads snapshot + tail and has everything.
+    let s3 = start(Store::redis(&url).await.unwrap()).await;
+    let mut n = Client::new(3);
+    n.connect(s3, &room).await;
+    assert_eq!(n.elements(), a.elements());
+}
