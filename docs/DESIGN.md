@@ -104,6 +104,21 @@ With `--redis`, each board is a Redis Stream:
 
 Any server can host any board, with no routing or ownership to manage. This is tested in CI against a real Redis instance.
 
+## Large boards and text editing
+
+The first browser client re-read the whole board after every message: export every element from WebAssembly as JSON, parse it, and redraw every stroke. That is fine for a hundred strokes. It is quadratic when a burst arrives as one message per stroke. A 5,000-stroke board never caught up in the benchmark.
+
+Now:
+- **Local edits** wait in `pending_ops` and go out as one message.
+- **The WebAssembly side** records which elements each applied op touched. `take_changes()` returns only those (or everything after a load or rebase).
+- **The UI's store** keeps elements sorted by id and applies the changes. It tells the ink layer whether new strokes can be drawn on top or the cache must be rebuilt.
+- **The ink layer** is an offscreen canvas holding every finished stroke. It is rebuilt only on camera changes, removals, moves and drags, and then draws only strokes whose bounding box is on screen.
+- **Remote changes** are applied at most once per animation frame. Local ones are applied immediately, so the UI never lags the user's own typing.
+
+**A bug this exposed.** Deferring remote updates to the next frame broke concurrent typing in one formula: letters landed in the wrong order. The text field sent edits as positions ("insert at 7"), computed against the text it was showing. Once another person's edit had reached the CRDT but not yet the screen, those positions pointed at the wrong characters. The old code had the same race, just a narrower window.
+
+The fix is to send edits the way the CRDT thinks about them: "insert after character `c`, delete characters `d1, d2`" (`Doc::edit_text_at`). Those ids mean the same thing on every replica, however stale the field's view is. The caret is anchored the same way, to the id of the character before it. The two-browser concurrent typing test failed on the position version and passes on the id version.
+
 ## What I'd do next
 
 - **Tombstone collection.** Snapshots drop history, but deleted characters stay in the text CRDT forever, because an offline client might still insert next to one. Collecting them safely needs to know that every replica has moved past them.

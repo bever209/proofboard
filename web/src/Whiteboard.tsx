@@ -1,6 +1,7 @@
 import katex from "katex";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { diffText, hex, simplify, strokeAt, toScreen, toWorld, zoomAt, type Camera, type El, type TextEl } from "./geometry";
+import { diffText, hex, simplify, strokeAt, toScreen, toWorld, zoomAt, type Camera, type El, type StrokeEl, type TextEl } from "./geometry";
+import { ElementStore, strokeBounds } from "./store";
 import { Sync, type Status } from "./sync";
 
 type Tool = "pen" | "eraser" | "text" | "select" | "hand";
@@ -34,39 +35,74 @@ function Latex({ src }: { src: string }) {
   return <span dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
-/** The text field for editing one box. Keeps the caret in place when other people edit the same box. */
-function TextEditor({ el, onEdit, onDone }: { el: TextEl; onEdit: (before: string, after: string) => void; onDone: () => void }) {
+/** Code point index <-> UTF-16 index (textarea selections are UTF-16; the CRDT counts code points). */
+const toCp = (s: string, u16: number) => Array.from(s.slice(0, u16)).length;
+const toU16 = (s: string, cp: number) => Array.from(s).slice(0, cp).join("").length;
+
+type TextState = { text: string; ids: string[] };
+
+/**
+ * The text field for editing one box. Edits are sent anchored to character
+ * ids (after this character, delete these characters), never as positions,
+ * so they keep their meaning even if other people's edits reached the board
+ * before this field caught up. The caret is anchored to a character id too.
+ */
+function TextEditor({
+  el,
+  getState,
+  editAt,
+  onDone,
+}: {
+  el: TextEl;
+  getState: () => TextState;
+  editAt: (after: string | null, del: string[], insert: string) => string | null;
+  onDone: () => void;
+}) {
   const ref = useRef<HTMLTextAreaElement>(null);
-  const shown = useRef(el.text);
+  const shown = useRef<TextState>(getState());
+  const setCaret = (ta: HTMLTextAreaElement, cp: number) => {
+    const u = toU16(ta.value, cp);
+    ta.setSelectionRange(u, u);
+  };
   useEffect(() => {
-    ref.current?.focus();
-    ref.current?.setSelectionRange(el.text.length, el.text.length);
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    const ta = ref.current;
+    if (!ta) return;
+    ta.focus();
+    setCaret(ta, shown.current.ids.length);
+  }, []);
+  // Someone else edited this box: show their change, keep our caret after the same character.
   useLayoutEffect(() => {
     const ta = ref.current;
-    if (!ta || shown.current === el.text) return;
-    // A remote edit changed the text under us: shift the caret past it.
-    const d = diffText(shown.current, el.text);
-    let caret = ta.selectionStart;
-    if (d) {
-      const at = Array.from(shown.current).slice(0, d.index).join("").length;
-      if (at < caret) caret = Math.max(at, caret - d.remove) + d.insert.length;
-    }
-    ta.value = el.text;
-    ta.setSelectionRange(caret, caret);
-    shown.current = el.text;
-  }, [el.text]);
+    if (!ta) return;
+    const fresh = getState();
+    if (fresh.text === shown.current.text) return;
+    const caret = toCp(ta.value, ta.selectionStart);
+    const anchor = caret > 0 ? shown.current.ids[caret - 1] : null;
+    let at = anchor ? fresh.ids.indexOf(anchor) + 1 : 0;
+    if (anchor && at === 0) at = Math.min(caret, fresh.ids.length); // our anchor was deleted
+    ta.value = fresh.text;
+    setCaret(ta, at);
+    shown.current = fresh;
+  }, [el.text]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <textarea
       ref={ref}
       className="editor"
-      defaultValue={el.text}
+      defaultValue={shown.current.text}
       spellCheck={false}
       aria-label="LaTeX source"
       onChange={(e) => {
+        const ta = e.target;
         const before = shown.current;
-        shown.current = e.target.value;
-        onEdit(before, e.target.value);
+        const d = diffText(before.text, ta.value);
+        if (!d) return;
+        const anchor = d.index > 0 ? before.ids[d.index - 1] : null;
+        const last = editAt(anchor, before.ids.slice(d.index, d.index + d.remove), d.insert);
+        const fresh = getState();
+        const caretAfter = last ?? anchor;
+        if (fresh.text !== ta.value) ta.value = fresh.text;
+        setCaret(ta, caretAfter ? fresh.ids.indexOf(caretAfter) + 1 : 0);
+        shown.current = fresh;
       }}
       onKeyDown={(e) => {
         if (e.key === "Escape" || (e.key === "Enter" && (e.metaKey || e.ctrlKey))) {
@@ -80,6 +116,45 @@ function TextEditor({ el, onEdit, onDone }: { el: TextEl; onEdit: (before: strin
     />
   );
 }
+
+type Ctx = CanvasRenderingContext2D;
+
+/** Draw one stroke path (smoothed with quadratic curves through midpoints). */
+function drawPath(ctx: Ctx, x: number, y: number, p: number[], color: string, width: number, alpha = 1) {
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = ctx.fillStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = ctx.lineJoin = "round";
+  if (p.length === 2) {
+    ctx.beginPath();
+    ctx.arc(x + p[0], y + p[1], width / 2, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+  ctx.beginPath();
+  ctx.moveTo(x + p[0], y + p[1]);
+  for (let i = 2; i + 2 < p.length; i += 2) {
+    const mx = (p[i] + p[i + 2]) / 2, my = (p[i + 1] + p[i + 3]) / 2;
+    ctx.quadraticCurveTo(x + p[i], y + p[i + 1], x + mx, y + my);
+  }
+  ctx.lineTo(x + p[p.length - 2], y + p[p.length - 1]);
+  ctx.stroke();
+}
+
+/**
+ * Finished strokes are drawn into an offscreen canvas and reused across
+ * frames. New strokes on top are drawn onto it incrementally; anything else
+ * (camera change, resize, removal, move, the stroke being dragged) rebuilds
+ * it, drawing only strokes whose bounds intersect the viewport.
+ */
+type InkLayer = { c: HTMLCanvasElement | null; cam: Camera | null; valid: boolean; exclude: string | null; pending: StrokeEl[] };
+
+/** Timings of the two expensive steps, read by the large-board benchmark. */
+const perf = { sync: [] as number[], draw: [] as number[] };
+const keep = (a: number[], v: number) => {
+  a.push(v);
+  if (a.length > 200) a.shift();
+};
 
 export function Whiteboard({ room, name, color }: { room: string; name: string; color: number }) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -101,13 +176,32 @@ export function Whiteboard({ room, name, color }: { room: string; name: string; 
   const gesture = useRef<{ kind: "pan" | "move" | "erase"; sx: number; sy: number; cam: Camera; id?: string; from?: [number, number] } | null>(null);
   const lastPresence = useRef(0);
   const frame = useRef(0);
+  const store = useRef(new ElementStore());
+  const layer = useRef<InkLayer>({ c: null, cam: null, valid: false, exclude: null, pending: [] });
+  const pulling = useRef(0);
   const state = useRef({ els, cam, peers, drag });
   state.current = { els, cam, peers, drag };
 
   // ---- sync lifecycle
   useEffect(() => {
     const s = new Sync(room, name, color, {
-      onChange: () => setEls(JSON.parse(s.board.elements_json())),
+      // Coalesce: however many messages arrive, update at most once a frame,
+      // and only with what changed.
+      // and only with what changed. Our own edits apply immediately.
+      onChange: (local) => {
+        const pull = () => {
+          cancelAnimationFrame(pulling.current);
+          pulling.current = 0;
+          const t = performance.now();
+          const r = store.current.apply(JSON.parse(s.board.take_changes()));
+          if (r.rebuild) layer.current.valid = false;
+          else layer.current.pending.push(...r.appended);
+          setEls(store.current.list());
+          keep(perf.sync, performance.now() - t);
+        };
+        if (local) pull();
+        else if (!pulling.current) pulling.current = requestAnimationFrame(pull);
+      },
       onPeers: () => setPeers(JSON.parse(s.board.peers_json())),
       onStatus: (st) => {
         setStatus(st);
@@ -123,6 +217,16 @@ export function Whiteboard({ room, name, color }: { room: string; name: string; 
       peers: () => JSON.parse(s.board.peers_json()),
       status: () => s.status,
       pause: (p: boolean) => s.setPaused(p),
+      perf: () => perf,
+      // Benchmark helper: add n random strokes as local edits.
+      bulk: (n: number, pts = 40) => {
+        for (let i = 0; i < n; i++) {
+          const p = new Float32Array(pts * 2);
+          for (let j = 2; j < p.length; j++) p[j] = p[j - 2] + Math.random() * 6 - 3;
+          s.board.add_stroke(Math.random() * 3000, Math.random() * 2000, 0x1f2933, 2, p);
+        }
+        s.local();
+      },
     };
     return () => s.stop();
   }, [room]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -134,6 +238,7 @@ export function Whiteboard({ room, name, color }: { room: string; name: string; 
   // ---- rendering
   const draw = useCallback(() => {
     frame.current = 0;
+    const t0 = performance.now();
     const c = canvas.current;
     if (!c) return;
     const dpr = window.devicePixelRatio || 1;
@@ -154,38 +259,49 @@ export function Whiteboard({ room, name, color }: { room: string; name: string; 
       for (let x = ((cam.x % step) + step) % step; x < w; x += step)
         for (let y = ((cam.y % step) + step) % step; y < h; y += step) ctx.fillRect(x, y, r, r);
     }
-    ctx.setTransform(dpr * cam.zoom, 0, 0, dpr * cam.zoom, dpr * cam.x, dpr * cam.y);
-    const path = (x: number, y: number, p: number[], color: string, width: number, alpha = 1) => {
-      ctx.globalAlpha = alpha;
-      ctx.strokeStyle = ctx.fillStyle = color;
-      ctx.lineWidth = width;
-      ctx.lineCap = ctx.lineJoin = "round";
-      if (p.length === 2) {
-        ctx.beginPath();
-        ctx.arc(x + p[0], y + p[1], width / 2, 0, Math.PI * 2);
-        ctx.fill();
-        return;
+    // The cached ink layer, rebuilt or extended as needed.
+    const L = layer.current;
+    if (!L.c) L.c = document.createElement("canvas");
+    const exclude = drag?.id ?? null;
+    const world = (lctx: Ctx) => lctx.setTransform(dpr * cam.zoom, 0, 0, dpr * cam.zoom, dpr * cam.x, dpr * cam.y);
+    if (!L.valid || L.cam !== cam || L.exclude !== exclude || L.c.width !== c.width || L.c.height !== c.height) {
+      L.c.width = c.width;
+      L.c.height = c.height;
+      const lctx = L.c.getContext("2d")!;
+      lctx.setTransform(1, 0, 0, 1, 0, 0);
+      lctx.clearRect(0, 0, L.c.width, L.c.height);
+      world(lctx);
+      const v0 = toWorld(cam, 0, 0), v1 = toWorld(cam, w, h);
+      for (const e of els) {
+        if (e.kind !== "stroke" || e.id === exclude) continue;
+        const b = strokeBounds(e);
+        if (b[2] < v0.x || b[0] > v1.x || b[3] < v0.y || b[1] > v1.y) continue; // off screen
+        drawPath(lctx, e.x, e.y, e.pts, hex(e.color), e.width);
       }
-      ctx.beginPath();
-      ctx.moveTo(x + p[0], y + p[1]);
-      // Quadratic curves through midpoints: smooth without overshoot.
-      for (let i = 2; i + 2 < p.length; i += 2) {
-        const mx = (p[i] + p[i + 2]) / 2, my = (p[i + 1] + p[i + 3]) / 2;
-        ctx.quadraticCurveTo(x + p[i], y + p[i + 1], x + mx, y + my);
-      }
-      ctx.lineTo(x + p[p.length - 2], y + p[p.length - 1]);
-      ctx.stroke();
-    };
-    for (const e of els) {
-      if (e.kind !== "stroke") continue;
-      const off = drag && drag.id === e.id ? drag : { dx: 0, dy: 0 };
-      path(e.x + off.dx, e.y + off.dy, e.pts, hex(e.color), e.width);
-      if (drag?.id === e.id) path(e.x + off.dx, e.y + off.dy, e.pts, "#2f80ed", e.width + 6, 0.18);
+      Object.assign(L, { valid: true, cam, exclude, pending: [] });
+    } else if (L.pending.length) {
+      const lctx = L.c.getContext("2d")!;
+      world(lctx);
+      for (const e of L.pending) drawPath(lctx, e.x, e.y, e.pts, hex(e.color), e.width);
+      L.pending = [];
     }
-    for (const p of peers) if (p.drawing) path(p.drawing[0], p.drawing[1], p.drawing[2], hex(p.color), 3, 0.55);
-    const l = live.current;
-    if (l && l.pts.length) path(l.ox, l.oy, l.pts, hex(ink), width);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
+    ctx.drawImage(L.c, 0, 0);
+    // Live things on top: the stroke being dragged, others' strokes in progress, ours.
+    world(ctx);
+    if (drag) {
+      const e = els.find((x) => x.id === drag.id);
+      if (e && e.kind === "stroke") {
+        drawPath(ctx, e.x + drag.dx, e.y + drag.dy, e.pts, hex(e.color), e.width);
+        drawPath(ctx, e.x + drag.dx, e.y + drag.dy, e.pts, "#2f80ed", e.width + 6, 0.18);
+      }
+    }
+    for (const p of peers) if (p.drawing) drawPath(ctx, p.drawing[0], p.drawing[1], p.drawing[2], hex(p.color), 3, 0.55);
+    const l = live.current;
+    if (l && l.pts.length) drawPath(ctx, l.ox, l.oy, l.pts, hex(ink), width);
+    ctx.globalAlpha = 1;
+    keep(perf.draw, performance.now() - t0);
   }, [ink, width]);
 
   const requestDraw = useCallback(() => {
@@ -428,11 +544,11 @@ export function Whiteboard({ room, name, color }: { room: string; name: string; 
                 <>
                   <TextEditor
                     el={el}
-                    onEdit={(before, after) => {
-                      const d = diffText(before, after);
-                      if (!d) return;
-                      sync.board.edit_text(el.id, d.index, d.remove, d.insert);
+                    getState={() => JSON.parse(sync.board.text_state(el.id))}
+                    editAt={(after, del, insert) => {
+                      const last = sync.board.edit_text_at(el.id, after ?? undefined, del, insert);
                       sync.local();
+                      return last || null;
                     }}
                     onDone={finishEditing}
                   />

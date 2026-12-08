@@ -235,3 +235,23 @@ fn invalid_ops_do_not_block_later_ones() {
     a.apply([bad, good]);
     assert_eq!(a.element(s).unwrap().pos.value, (3.0, 4.0));
 }
+
+/// Edits by id keep their meaning even when the text changed underneath
+/// (an edit computed against a stale view): this is what the text field
+/// relies on. Positions would land in the wrong place; ids cannot.
+#[test]
+fn id_anchored_edits_survive_a_stale_view() {
+    let mut a = Doc::new(1);
+    let t = a.add_text(0.0, 0.0, "x^2")[0].id();
+    let (_, ids) = a.text_with_ids(t).unwrap(); // what A's text field shows
+                                                // Before A's edit is computed, B's edit lands: "r^2 = " at the start.
+    let mut b = Doc::new(2);
+    b.apply(a.log().to_vec());
+    b.edit_text(t, 0, 0, "r^2 = ");
+    a.apply(b.log().to_vec());
+    // A types " + y^2" after the last character it saw, and deletes "^2"
+    // into "^{2}", all from the stale view.
+    a.edit_text_at(t, Some(ids[2]), &[], " + y^2");
+    a.edit_text_at(t, Some(ids[0]), &ids[1..3], "^{2}");
+    assert_eq!(a.element(t).unwrap().text().unwrap(), "r^2 = x^{2} + y^2");
+}

@@ -513,6 +513,59 @@ impl Doc {
         ops
     }
 
+    /// Edit a text box by character ids rather than positions: delete
+    /// `delete`, then insert `insert` after `after` (or at the start). This
+    /// is what a text field should send, because ids mean the same thing on
+    /// every replica no matter what other edits have arrived since the user
+    /// last saw the text, while positions do not. Unknown ids are ignored.
+    /// Returns the ops and the id of the last inserted character.
+    pub fn edit_text_at(
+        &mut self,
+        target: Id,
+        after: Option<Id>,
+        delete: &[Id],
+        insert: &str,
+    ) -> (Vec<Op>, Option<Id>) {
+        let Some(Element {
+            kind: ElementKind::Text(r),
+            ..
+        }) = self.elements.get(&target)
+        else {
+            return (vec![], None);
+        };
+        let after = after.filter(|a| r.contains(*a));
+        let doomed: Vec<Id> = delete.iter().copied().filter(|c| r.contains(*c)).collect();
+        let mut ops = Vec::new();
+        if !doomed.is_empty() {
+            ops.push(self.local(OpKind::Delete {
+                target,
+                chars: doomed,
+            }));
+        }
+        let mut last = None;
+        if !insert.is_empty() {
+            let op = self.local(OpKind::Insert {
+                target,
+                after,
+                text: insert.to_string(),
+            });
+            last = Some(Id::new(op.lamport + op.span() - 1, op.replica));
+            ops.push(op);
+        }
+        (ops, last)
+    }
+
+    /// A text box's visible characters and their ids.
+    pub fn text_with_ids(&self, target: Id) -> Option<(String, Vec<Id>)> {
+        match self.elements.get(&target) {
+            Some(Element {
+                kind: ElementKind::Text(r),
+                ..
+            }) => Some((r.text(), r.visible_ids())),
+            _ => None,
+        }
+    }
+
     /// A canonical description of the visible state, for convergence tests.
     pub fn fingerprint(&self) -> String {
         let mut s = String::new();

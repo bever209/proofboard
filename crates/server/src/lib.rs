@@ -33,6 +33,7 @@ pub struct Metrics {
     pub snapshots: AtomicU64,
     pub snapshot_welcomes: AtomicU64,
     pub bad_messages: AtomicU64,
+    pub rejected: AtomicU64,
     next_conn: AtomicU64,
 }
 
@@ -120,6 +121,12 @@ impl Metrics {
                 c.snapshot_welcomes.load(Relaxed),
             ),
             g(
+                "rejected_messages_total",
+                "Messages over a size or rate limit (connection closed).",
+                "counter",
+                c.rejected.load(Relaxed),
+            ),
+            g(
                 "slow_client_drops_total",
                 "Connections dropped for falling behind.",
                 "counter",
@@ -146,6 +153,82 @@ pub fn valid_room(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Ops per second a connection may send on average. Generous: a fast
+/// drawer produces tens per second.
+pub const MAX_OPS_PER_SEC: f64 = 2_000.0;
+/// Burst allowance, so a long offline session can upload in one go.
+pub const MAX_OPS_BURST: f64 = 50_000.0;
+/// Limits on a single op, so one message can't make every replica do
+/// unbounded work.
+pub const MAX_STROKE_POINTS: usize = 20_000;
+pub const MAX_TEXT_CHARS: usize = 20_000;
+
+/// Check a client message against the per-op limits; returns its cost in
+/// rate-limit tokens (at least 1, so floods of small messages count too).
+pub fn validate(msg: &ClientMsg) -> Result<f64, &'static str> {
+    use proofboard_core::OpKind;
+    let drawing_ok = |p: &proofboard_core::Presence| {
+        p.name.len() <= 64
+            && p.drawing
+                .as_ref()
+                .is_none_or(|d| d.2.len() <= 2 * MAX_STROKE_POINTS)
+    };
+    match msg {
+        ClientMsg::Hello { presence, .. } | ClientMsg::Presence(presence) => {
+            if drawing_ok(presence) {
+                Ok(1.0)
+            } else {
+                Err("presence too large")
+            }
+        }
+        ClientMsg::Ops(ops) => {
+            for op in ops {
+                let ok = match &op.kind {
+                    OpKind::Stroke { pts, .. } => pts.len() <= 2 * MAX_STROKE_POINTS,
+                    OpKind::Insert { text, .. } => text.chars().count() <= MAX_TEXT_CHARS,
+                    OpKind::Delete { chars, .. } => chars.len() <= MAX_TEXT_CHARS,
+                    _ => true,
+                };
+                if !ok {
+                    return Err("op too large");
+                }
+            }
+            Ok((ops.len() as f64).max(1.0))
+        }
+    }
+}
+
+/// Token bucket: `rate` tokens per second, holding at most `burst`.
+pub struct Bucket {
+    tokens: f64,
+    rate: f64,
+    burst: f64,
+    last: std::time::Instant,
+}
+
+impl Bucket {
+    pub fn new(rate: f64, burst: f64) -> Self {
+        Bucket {
+            tokens: burst,
+            rate,
+            burst,
+            last: std::time::Instant::now(),
+        }
+    }
+    pub fn take(&mut self, n: f64) -> bool {
+        let now = std::time::Instant::now();
+        self.tokens =
+            (self.tokens + self.rate * now.duration_since(self.last).as_secs_f64()).min(self.burst);
+        self.last = now;
+        if self.tokens >= n {
+            self.tokens -= n;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Largest message accepted from a client (a big paste or a long offline session).
@@ -216,11 +299,13 @@ async fn connection(sock: WebSocket, s: AppState, room: String) {
     let conn = s.rooms.metrics.next_conn.fetch_add(1, Relaxed);
     let (mut sink, mut stream) = sock.split();
     let (tx, mut rx) = mpsc::channel(CONN_QUEUE);
+    let err_tx = tx.clone(); // to tell the client why we close
     s.rooms.send(&room, RoomMsg::Join { conn, tx });
+    let mut bucket = Bucket::new(MAX_OPS_PER_SEC, MAX_OPS_BURST);
 
     // Writer: the room pushes encoded messages; this task owns the socket's
     // send half. When the room drops our sender (slow client), it ends.
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(bytes) = rx.recv().await {
             if sink.send(Message::Binary(bytes)).await.is_err() {
                 break;
@@ -233,13 +318,28 @@ async fn connection(sock: WebSocket, s: AppState, room: String) {
         match msg {
             Message::Binary(b) => {
                 s.rooms.metrics.bytes_in.fetch_add(b.len() as u64, Relaxed);
-                match decode::<ClientMsg>(&b) {
-                    Ok(msg) => s.rooms.send(&room, RoomMsg::Client { conn, msg }),
+                let msg = match decode::<ClientMsg>(&b) {
+                    Ok(m) => m,
                     Err(_) => {
                         s.rooms.metrics.bad_messages.fetch_add(1, Relaxed);
                         break;
                     }
+                };
+                let verdict = validate(&msg).and_then(|cost| {
+                    if bucket.take(cost) {
+                        Ok(())
+                    } else {
+                        Err("rate limit exceeded")
+                    }
+                });
+                if let Err(why) = verdict {
+                    s.rooms.metrics.rejected.fetch_add(1, Relaxed);
+                    let _ = err_tx.try_send(axum::body::Bytes::from(proofboard_core::encode(
+                        &proofboard_core::ServerMsg::Error(why.into()),
+                    )));
+                    break;
                 }
+                s.rooms.send(&room, RoomMsg::Client { conn, msg });
             }
             Message::Close(_) => break,
             _ => {}
@@ -249,7 +349,14 @@ async fn connection(sock: WebSocket, s: AppState, room: String) {
         }
     }
     s.rooms.send(&room, RoomMsg::Leave { conn });
-    writer.abort();
+    // Let the writer flush (an error message, say) before closing.
+    drop(err_tx);
+    if tokio::time::timeout(std::time::Duration::from_millis(500), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
 }
 
 /// Bind and serve; returns the bound address (useful with port 0 in tests).

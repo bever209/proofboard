@@ -418,3 +418,88 @@ async fn redis_compaction_trims_the_stream() {
     n.connect(s3, &room).await;
     assert_eq!(n.elements(), a.elements());
 }
+
+/// Send raw client messages and return the first error the server reports
+/// before closing (or None if it never does within a few seconds).
+async fn error_after(
+    addr: SocketAddr,
+    room: &str,
+    msgs: Vec<proofboard_core::ClientMsg>,
+) -> Option<String> {
+    use proofboard_core::{decode, encode, ServerMsg};
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/{room}"))
+        .await
+        .unwrap();
+    for m in msgs {
+        if ws.send(Message::Binary(encode(&m).into())).await.is_err() {
+            break;
+        }
+    }
+    let r = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(Ok(m)) = ws.next().await {
+            if let Message::Binary(b) = m {
+                if let Ok(ServerMsg::Error(e)) = decode::<ServerMsg>(&b) {
+                    return Some(e);
+                }
+            }
+        }
+        None
+    })
+    .await;
+    r.ok().flatten()
+}
+
+fn hello(session: u64) -> proofboard_core::ClientMsg {
+    proofboard_core::ClientMsg::Hello {
+        session,
+        vv: Default::default(),
+        presence: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn floods_are_rate_limited() {
+    let addr = start(Store::memory()).await;
+    let mut d = proofboard_core::Doc::new(77);
+    let mut msgs = vec![hello(77)];
+    for _ in 0..80 {
+        let ops: Vec<_> = (0..1000)
+            .map(|i| d.add_stroke(i as f32, 0.0, 0, 1.0, &[0.0, 0.0]))
+            .collect();
+        msgs.push(proofboard_core::ClientMsg::Ops(ops));
+    }
+    assert_eq!(
+        error_after(addr, "flood", msgs).await.as_deref(),
+        Some("rate limit exceeded")
+    );
+}
+
+#[tokio::test]
+async fn oversized_ops_are_rejected() {
+    let addr = start(Store::memory()).await;
+    let mut d = proofboard_core::Doc::new(78);
+    let huge: Vec<f32> = (0..2 * (proofboard_server::MAX_STROKE_POINTS + 1))
+        .map(|i| i as f32)
+        .collect();
+    let op = d.add_stroke(0.0, 0.0, 0, 1.0, &huge);
+    let msgs = vec![hello(78), proofboard_core::ClientMsg::Ops(vec![op])];
+    assert_eq!(
+        error_after(addr, "huge", msgs).await.as_deref(),
+        Some("op too large")
+    );
+}
+
+#[tokio::test]
+async fn a_large_offline_upload_is_still_accepted() {
+    // 20,000 offline edits arrive in one burst on reconnect: under the burst limit.
+    let addr = start(Store::memory()).await;
+    let mut a = Client::new(1);
+    for i in 0..20_000 {
+        a.board.add_stroke(i as f32, 0.0, 0, 1.0, vec![0.0, 0.0]);
+    }
+    a.connect(addr, "upload").await;
+    a.synced().await;
+    let mut b = Client::new(2);
+    b.connect(addr, "upload").await;
+    assert_eq!(b.elements().matches("stroke").count(), 20_000);
+}

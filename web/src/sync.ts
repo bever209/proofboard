@@ -45,7 +45,8 @@ function randomSession(): [number, number] {
 }
 
 export type SyncEvents = {
-  onChange: () => void;
+  /** `local`: caused by our own edit (update now, so the UI never lags the user). */
+  onChange: (local: boolean) => void;
   onPeers: () => void;
   onStatus: (s: Status) => void;
   onError: (msg: string) => void;
@@ -70,7 +71,7 @@ export class Sync {
     try {
       const saved = await idbGet(this.room);
       if (saved) this.board.load(saved);
-      this.ev.onChange();
+      this.ev.onChange(true);
     } catch (e) {
       console.warn("could not read local copy", e);
     }
@@ -124,7 +125,7 @@ export class Sync {
       this.flush();
       if (ev.changed) {
         this.scheduleSave();
-        this.ev.onChange();
+        this.ev.onChange(false);
       }
       if (ev.peers) this.ev.onPeers();
       if (ev.error) this.ev.onError(ev.error);
@@ -156,7 +157,7 @@ export class Sync {
   local() {
     this.flush();
     this.scheduleSave();
-    this.ev.onChange();
+    this.ev.onChange(true);
     this.ev.onStatus(this.status);
   }
 

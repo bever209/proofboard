@@ -65,6 +65,21 @@ Zero errors in every run.
 
 On boards that are mostly pen strokes, the gain is smaller (81 to 28 ms in my test), because a stroke's points are state, not history.
 
+**Large boards in the browser** (`PERF=1 npx playwright test largeboard`, Chrome):
+- **Setup:** one user watches a board while another adds strokes one at a time. The numbers are the watcher's cost per change.
+
+| strokes on the board | before: update + draw per change | after: update + draw per change | after: one frame while panning |
+|---|---|---|---|
+| 1,000 | 6.9 + 1.1 ms | 0.1 + 0.2 ms | 0.6 ms |
+| 5,000 | never caught up (over 2 min) | 0.2 + 0.2 ms | 1.6 ms |
+| 20,000 | not attempted | 1.5 + 0.2 ms | 3.8 ms (p95 6.4) |
+
+- **What was wrong:** every received message re-exported the whole board from WebAssembly as JSON, and every frame redrew every stroke. A burst of strokes, sent one message each, made catching up quadratic.
+- **The fix, in three parts:**
+  - Local edits are batched into one message.
+  - The WebAssembly side reports only the elements that changed, and the UI applies them at most once per animation frame.
+  - Finished strokes are drawn once into a cached layer. New strokes are added to it on top; panning redraws only what is on screen.
+
 **CRDT** (`proofboard-loadtest crdt`):
 
 | | |
@@ -89,7 +104,9 @@ Typing started at 8,300 ops/s. Two caches in the sequence CRDT took it past 7 mi
 | Compaction | A property test models the real setup: one server and several clients. The server compacts at random moments while clients go offline, edit, reload from local storage under new session ids, and catch up through ops or snapshots. Nothing may be lost and everyone must converge. Breaking the rebase step, or letting the server serve history it already deleted, makes it fail. |
 | Server | Real server and real WebSockets, driven by the same client code the browser runs (compiled natively): sync, offline merge, late joiners, SQLite restart, compaction (history really deleted, the file really shrunk, restart from a snapshot, an offline user rejoining after compaction, Redis stream trimming across three servers), uploads from a closed tab's local copy, malformed input, and two servers sharing a board through Redis (in CI). |
 | Browser | [Playwright](https://playwright.dev) drives two separate browser sessions with mouse and keyboard: live strokes and LaTeX, two people typing in the same formula at once, offline edits merging, reload from IndexedDB, undo/redo/move/erase, cursors, and a late joiner plus an offline user catching up after the server compacts. All 7 pass repeatedly (21/21 in a 3x run). |
-| Web logic | Vitest unit tests for text diffing (in code points, not UTF-16), hit testing and the camera. |
+| Web logic | Vitest unit tests for text diffing (in code points, not UTF-16), hit testing, the camera, and the UI's incremental element store (checked against a naive rebuild over 3,000 random changes). |
+| Incremental updates | A property test runs random local edits, remote edits, reloads and snapshot rebases. A UI copy that is updated only from the change feed must equal the full board every time. Dropping removals from the feed makes it fail. |
+| Limits | The server enforces a per-connection token bucket (2,000 edits/s, bursts of 50,000 for offline uploads) and per-edit size limits, and closes offenders with an error. Tests cover a flood, an oversized stroke, and a legitimate 20,000-edit offline upload. |
 
 CI runs formatting, Clippy with warnings as errors, all of the above (with a real Redis service), and a Docker build plus a smoke test.
 

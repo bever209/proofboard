@@ -6,11 +6,11 @@
 //! messages to `receive()`.
 
 use proofboard_core::{
-    decode, encode, stroke, ClientMsg, Doc, ElementKind, Id, Op, Presence, ServerMsg, Snapshot,
-    VersionVector,
+    decode, encode, stroke, ClientMsg, Doc, Element, ElementKind, Id, Op, OpKind, Presence,
+    ServerMsg, Snapshot, VersionVector,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use wasm_bindgen::prelude::*;
 
 #[derive(Serialize)]
@@ -57,9 +57,55 @@ pub struct Board {
     server_vv: VersionVector,
     online: bool,
     outbox: VecDeque<Vec<u8>>,
+    /// Local ops not yet handed to the socket. Kept apart from `outbox` so a
+    /// burst of edits (a paste, a bulk import) goes out as one message.
+    pending_ops: Vec<Op>,
     peers: BTreeMap<u64, Presence>,
     presence: Presence,
     revision: u32,
+    /// Elements changed since the last `take_changes`, so the UI can update
+    /// incrementally instead of re-reading the whole board.
+    dirty: BTreeSet<Id>,
+    /// Everything may have changed (load, rebase): send a full view.
+    full: bool,
+}
+
+/// The element an op creates or changes.
+fn touched(op: &Op) -> Id {
+    match &op.kind {
+        OpKind::Stroke { .. } | OpKind::Text { .. } => op.id(),
+        OpKind::Move { target, .. }
+        | OpKind::Visible { target, .. }
+        | OpKind::Insert { target, .. }
+        | OpKind::Delete { target, .. } => *target,
+    }
+}
+
+fn view(e: &Element) -> ElementView {
+    let (x, y) = e.pos.value;
+    match &e.kind {
+        ElementKind::Stroke { color, width, pts } => ElementView::Stroke {
+            id: e.id.to_string(),
+            x,
+            y,
+            color: *color,
+            width: *width,
+            pts: stroke::decode_points(pts),
+        },
+        ElementKind::Text(r) => ElementView::Text {
+            id: e.id.to_string(),
+            x,
+            y,
+            text: r.text(),
+        },
+    }
+}
+
+#[derive(Serialize)]
+struct Changes {
+    full: bool,
+    upsert: Vec<ElementView>,
+    remove: Vec<String>,
 }
 
 fn parse_id(s: &str) -> Result<Id, JsError> {
@@ -79,9 +125,12 @@ impl Board {
             server_vv: VersionVector::default(),
             online: false,
             outbox: VecDeque::new(),
+            pending_ops: Vec::new(),
             peers: BTreeMap::new(),
             presence: Presence::default(),
             revision: 0,
+            dirty: BTreeSet::new(),
+            full: true,
         }
     }
 
@@ -98,6 +147,7 @@ impl Board {
             }
         }
         self.revision += 1;
+        self.full = true;
         Ok(())
     }
 
@@ -116,6 +166,7 @@ impl Board {
     pub fn hello(&mut self, name: String, color: u32) -> Vec<u8> {
         self.online = false;
         self.outbox.clear();
+        self.pending_ops.clear(); // still in the log; Welcome decides what to upload
         self.presence.name = name;
         self.presence.color = color;
         encode(&ClientMsg::Hello {
@@ -128,6 +179,7 @@ impl Board {
     pub fn disconnected(&mut self) {
         self.online = false;
         self.outbox.clear();
+        self.pending_ops.clear();
         if !self.peers.is_empty() {
             self.peers.clear();
         }
@@ -153,8 +205,11 @@ impl Board {
                     // own unconfirmed edits on top.
                     self.doc.rebase(snap);
                     ev.changed = true;
+                    self.full = true;
                 }
-                ev.changed |= !self.doc.apply(ops).is_empty();
+                let applied = self.doc.apply(ops);
+                self.dirty.extend(applied.iter().map(touched));
+                ev.changed |= !applied.is_empty();
                 self.server_vv = vv;
                 // Upload whatever the server lacks: offline edits, or edits
                 // from earlier sessions that never made it.
@@ -175,7 +230,9 @@ impl Board {
                         self.server_vv.set(o.replica, o.seq);
                     }
                 }
-                ev.changed = !self.doc.apply(ops).is_empty();
+                let applied = self.doc.apply(ops);
+                self.dirty.extend(applied.iter().map(touched));
+                ev.changed = !applied.is_empty();
             }
             ServerMsg::Ack(vv) => {
                 self.server_vv.merge(&vv);
@@ -203,7 +260,11 @@ impl Board {
 
     /// The next message to send, if any. Call until it returns undefined.
     pub fn next_outgoing(&mut self) -> Option<Vec<u8>> {
-        self.outbox.pop_front()
+        if let Some(m) = self.outbox.pop_front() {
+            return Some(m);
+        }
+        (!self.pending_ops.is_empty())
+            .then(|| encode(&ClientMsg::Ops(std::mem::take(&mut self.pending_ops))))
     }
 
     /// Local ops the server has not confirmed yet.
@@ -220,9 +281,43 @@ impl Board {
             return;
         }
         self.revision += 1;
+        self.dirty.extend(ops.iter().map(touched));
         if self.online {
-            self.outbox.push_back(encode(&ClientMsg::Ops(ops)));
+            self.pending_ops.extend(ops);
         }
+    }
+
+    /// What changed since the last call, as JSON `{full, upsert, remove}`:
+    /// elements to add or replace (in z-order) and ids to drop. When `full`
+    /// is set, `upsert` is the whole visible board.
+    pub fn take_changes(&mut self) -> String {
+        let c = if std::mem::take(&mut self.full) {
+            self.dirty.clear();
+            Changes {
+                full: true,
+                upsert: self
+                    .doc
+                    .elements()
+                    .filter(|e| e.visible.value)
+                    .map(view)
+                    .collect(),
+                remove: vec![],
+            }
+        } else {
+            let mut c = Changes {
+                full: false,
+                upsert: vec![],
+                remove: vec![],
+            };
+            for id in std::mem::take(&mut self.dirty) {
+                match self.doc.element(id) {
+                    Some(e) if e.visible.value => c.upsert.push(view(e)),
+                    _ => c.remove.push(id.to_string()),
+                }
+            }
+            c
+        };
+        serde_json::to_string(&c).unwrap()
     }
 
     /// `pts` are interleaved x, y relative to (x, y). Returns the new id.
@@ -265,6 +360,37 @@ impl Board {
         Ok(())
     }
 
+    /// Edit by character ids (see `Doc::edit_text_at`); the text field sends
+    /// these so concurrent edits can never shift its positions. Returns the
+    /// id of the last inserted character, or "" if nothing was inserted.
+    pub fn edit_text_at(
+        &mut self,
+        id: &str,
+        after: Option<String>,
+        delete: Vec<String>,
+        insert: &str,
+    ) -> Result<String, JsError> {
+        let after = after.map(|a| parse_id(&a)).transpose()?;
+        let delete = delete
+            .iter()
+            .map(|d| parse_id(d))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (ops, last) = self.doc.edit_text_at(parse_id(id)?, after, &delete, insert);
+        self.local(ops);
+        Ok(last.map(|l| l.to_string()).unwrap_or_default())
+    }
+
+    /// A text box's text and the ids of its visible characters, as JSON
+    /// `{text, ids}` (ids are per Unicode scalar value, like the text).
+    pub fn text_state(&self, id: &str) -> Result<String, JsError> {
+        let (text, ids) = self
+            .doc
+            .text_with_ids(parse_id(id)?)
+            .ok_or_else(|| JsError::new("not a text box"))?;
+        let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+        Ok(serde_json::json!({ "text": text, "ids": ids }).to_string())
+    }
+
     /// `{x, y, visible}` of one element, for undo.
     pub fn element_state(&self, id: &str) -> Result<String, JsError> {
         let el = self
@@ -283,25 +409,7 @@ impl Board {
             .doc
             .elements()
             .filter(|e| e.visible.value)
-            .map(|e| {
-                let (x, y) = e.pos.value;
-                match &e.kind {
-                    ElementKind::Stroke { color, width, pts } => ElementView::Stroke {
-                        id: e.id.to_string(),
-                        x,
-                        y,
-                        color: *color,
-                        width: *width,
-                        pts: stroke::decode_points(pts),
-                    },
-                    ElementKind::Text(r) => ElementView::Text {
-                        id: e.id.to_string(),
-                        x,
-                        y,
-                        text: r.text(),
-                    },
-                }
-            })
+            .map(view)
             .collect();
         serde_json::to_string(&views).unwrap()
     }

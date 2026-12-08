@@ -1,0 +1,3 @@
+{"strokes":1000,"sync_median_ms":6.9,"sync_p95_ms":7.4,"draw_median_ms":1.1,"draw_p95_ms":2.0,"samples":30,"note":"before incremental rendering"}
+{"strokes":5000,"note":"before incremental rendering: the second browser had not caught up after 120 s (one full re-export per received message)"}
+{"strokes":20000,"note":"before incremental rendering: not attempted after 5000 timed out"}
