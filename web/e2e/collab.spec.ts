@@ -3,7 +3,8 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 
 type El = { kind: string; id: string; x: number; y: number; text?: string };
-const els = (p: Page) => p.evaluate(() => (window as any).__pb.elements() as El[]);
+// Empty until the app (and its WebAssembly) has loaded, e.g. right after a reload.
+const els = (p: Page) => p.evaluate(() => ((window as any).__pb?.elements() ?? []) as El[]);
 const status = (p: Page) => p.getByTestId("status");
 
 async function openBoard(browser: Browser, room: string) {
@@ -93,6 +94,7 @@ test("the board survives a reload from the local copy", async ({ browser }) => {
   await a.keyboard.press("Escape");
   await a.waitForTimeout(500); // IndexedDB save is debounced
   await a.reload();
+  await expect(status(a)).toContainText("Saved");
   await expect.poll(async () => (await els(a)).length).toBe(2);
   // Now online: a second user receives what was only ever stored locally.
   const b = await openBoard(browser, r);
