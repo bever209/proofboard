@@ -199,9 +199,14 @@ impl Doc {
     }
 
     /// Drop log entries a replica at `vv` already has (a client calls this
-    /// with what the server has acknowledged).
+    /// with what the server has acknowledged). Our own ops are always kept:
+    /// a server we reconnect to may not have read them yet (several servers
+    /// sharing Redis), and `rebase` must be able to re-apply them, or our
+    /// next local op would skip a sequence number. See docs/PROOF.md.
     pub fn trim_log(&mut self, vv: &VersionVector) {
-        self.log.retain(|o| o.seq > vv.get(o.replica));
+        let me = self.replica;
+        self.log
+            .retain(|o| o.replica == me || o.seq > vv.get(o.replica));
     }
 
     /// Replace this replica's state with `snap` (newer state from the

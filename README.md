@@ -80,6 +80,8 @@ Typing started at 8,300 ops/s. Two caches in the sequence CRDT took it past 7 mi
 
 | What | How |
 |---|---|
+| Proof | [`docs/PROOF.md`](docs/PROOF.md) proves convergence (strong eventual consistency), that nothing waits forever, exactly-once application, the RGA ordering, when typing can interleave, that snapshot catch-up loses nothing, and the stroke encoding's error bound. Writing it found a real bug (see Theorem 4), now fixed and covered by a test. |
+| Every delivery order | For small scenarios, instead of sampling, the tests try every possible delivery order. That covers 41,000 scenarios of 2 or 3 users making concurrent or causally chained edits: 6.4 million orders, every one ending in the identical state, with duplicate delivery changing nothing. Breaking the RGA rule or the last-writer-wins comparison makes them fail. |
 | Convergence | Property-based tests ([proptest](https://github.com/proptest-rs/proptest)) with 2 to 4 replicas making random concurrent edits and exchanging ops in random order, with duplicates and delays. Every replica must end in the identical state. Runs 400 cases locally and 2,000 in CI. |
 | The tests can fail | Deliberately breaking the RGA ordering rule, the last-writer-wins comparison, or the position cache makes the property tests fail. I checked each one. |
 | Text | Random edit sequences must match a plain `String` receiving the same edits. |

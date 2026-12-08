@@ -191,3 +191,45 @@ fn offline_edits_survive_a_snapshot_rebase() {
     assert_eq!(server.element(t).unwrap().text().unwrap(), "f(x) = x^2");
     assert_eq!(a.fingerprint(), server.fingerprint());
 }
+
+/// Found while writing docs/PROOF.md (Theorem 4). With several servers
+/// sharing Redis, a client acked by server A can reconnect to server B
+/// before B has read the client's ops from the stream. If B answers with
+/// a snapshot, the snapshot lacks ops the client already trimmed from its
+/// log. The client must still keep (and re-apply) its own ops, or its next
+/// local op would skip a sequence number and the earlier op would later be
+/// dropped as a duplicate.
+#[test]
+fn snapshot_from_a_lagging_server_keeps_our_own_ops() {
+    let mut a = Doc::new(0); // server A
+    let mut b = Doc::new(0); // server B, behind on the shared stream
+    let mut c = Doc::new(5); // the client
+    let t = c.add_text(0.0, 0.0, "x")[0].id();
+    a.apply(c.log().to_vec());
+    let acked = a.version().clone();
+    // A acknowledged everything.
+    c.trim_log(&acked);
+    // Someone else's edits reach B, and B compacts.
+    let mut d = Doc::new(6);
+    d.add_stroke(1.0, 1.0, 0, 1.0, &[0.0, 0.0]);
+    b.apply(d.log().to_vec());
+    b.compact();
+    // C reconnects to B, which hasn't read C's ops yet: snapshot path.
+    assert!(b.ops_since(c.version()).is_none());
+    c.rebase(b.snapshot());
+    // A new local edit.
+    c.add_stroke(2.0, 2.0, 0, 1.0, &[0.0, 0.0]);
+    // B catches up on the stream (A's copy of C's ops), then gets C's upload.
+    b.apply(a.log().to_vec());
+    b.apply(c.log_since(b.version()));
+    // C catches up from B.
+    match b.ops_since(c.version()) {
+        Some(ops) => {
+            c.apply(ops);
+        }
+        None => c.rebase(b.snapshot()),
+    }
+    assert_eq!(c.pending_len(), 0);
+    assert!(c.element(t).is_some(), "the client lost its own text box");
+    assert_eq!(c.fingerprint(), b.fingerprint());
+}

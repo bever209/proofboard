@@ -26,7 +26,7 @@ To merge an insert after character `r`, start just right of `r` and skip every c
 
 Every replica therefore lands on the same order. Deleted characters stay as tombstones so later inserts can still find their reference.
 
-A paste or a burst of typing is sent as one op holding a run of characters with consecutive ids. Two people typing at the same spot at the same time get "abcxyz" or "xyzabc", never "axbycz". There is a test for exactly that case.
+A paste or a burst of typing is sent as one op holding a run of characters with consecutive ids. Two people typing forward at the same spot at the same time get "abcxyz" or "xyzabc", never "axbycz". This is proven in [PROOF.md](PROOF.md) (Theorem 3) and checked in every delivery order. The guarantee is only for forward typing. If both people repeatedly type at the same position (each character before their previous one), RGA can interleave their characters. A test pins that case down too.
 
 ### Making text fast
 
