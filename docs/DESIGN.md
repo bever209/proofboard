@@ -62,7 +62,7 @@ Without compaction, a board's history only grows: every move, keystroke and undo
 A **snapshot** is the board's state at a version vector: every element, including tombstones and hidden elements, since undo and later inserts still need them. The server takes one after `--compact-every` edits (10,000 by default):
 
 1. It snapshots only committed state, with nothing waiting on missing dependencies. Edits are applied, then committed, before the check runs.
-2. It stores the snapshot and deletes the ops it covers in the same SQLite transaction. SQLite reuses the freed pages. With `--reclaim-space`, it also gives them back to the file system (incremental vacuum).
+2. It stores the snapshot and deletes the ops it covers in the same SQLite transaction. It then gives the freed pages back to the file system (incremental vacuum). With `--no-reclaim-space`, SQLite keeps them and reuses them instead.
 3. It drops the in-memory log. The document remembers the snapshot's version vector as its `base`.
 
 On Hello, the server compares the client's version vector with `base`. If the client has everything up to the snapshot, it gets ops as before. If not (a new user, or one who was offline across a compaction), or if it is missing more than 2,000 ops, it gets the snapshot.
@@ -76,7 +76,13 @@ Browsers save to IndexedDB the same way: a snapshot plus the unacknowledged ops.
 **Two things measurement caught:**
 
 - **The vacuum did nothing at first.** SQLite's `incremental_vacuum` frees one page each time its result is stepped. My first version stepped it once through `execute_batch`, so compaction deleted the rows but left the file as large as before. The fix steps every row. The SQLite test now checks that no free pages remain, and I confirmed that check fails on the old code.
-- **The vacuum mode had a cost.** After compaction, the load test's p99 looked worse. Alternating runs of the old and new servers showed it was real but small: about 34 ms versus 49 ms at p99. A build without `auto_vacuum` matched the old server, so the cause was incremental vacuum mode, which adds pointer-map writes to every commit. Shrinking the file is now opt-in (`--reclaim-space`). By default, freed space is reused, and the file stops growing instead of shrinking.
+- **What I wrongly concluded at first.** After compaction, the load test's p99 looked worse. I ran 5 alternating trials of the old server and the new one, and the new one came out about 15 ms worse at p99. I blamed incremental vacuum mode, and briefly made shrinking opt-in. Those 5 runs were too few for a skewed, outlier-prone metric: one run of the *old* server had a p99 of 185 ms.
+
+  A proper test settled it. I ran 12 alternating pairs of the same binary with and without vacuum mode, on an otherwise idle machine. I used a Mann-Whitney U test, because tail latencies are not normally distributed, and a bootstrap confidence interval for the difference in medians (`scripts/ab_stats.py`). Results:
+  - p99: +3.4 ms, 95% CI −11 to +8 ms, p = 0.47.
+  - p50: +0.65 ms, p = 0.10.
+
+  Neither difference is distinguishable from noise. So shrinking is on by default again, and `--no-reclaim-space` opts out. An earlier set of 10 pairs, run while another heavy job shared the CPU, also found no significant difference (p = 0.38), but with p99 values of up to 300 ms. That is why the final measurement was done on a quiet machine.
 
 ## The server
 

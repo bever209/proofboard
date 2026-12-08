@@ -330,7 +330,7 @@ async fn without_reclaim_compaction_still_deletes_history() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("pb.db");
     let db = db.to_str().unwrap();
-    let addr = start_compacting(Store::sqlite(db, true).unwrap(), 50).await;
+    let addr = start_compacting(Store::sqlite_with(db, true, false).unwrap(), 50).await;
     let mut a = Client::new(1);
     a.connect(addr, "noreclaim").await;
     for i in 0..200 {

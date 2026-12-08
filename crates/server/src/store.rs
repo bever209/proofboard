@@ -40,13 +40,13 @@ impl Store {
     }
 
     pub fn sqlite(path: &str, durable: bool) -> Result<Self> {
-        Self::sqlite_with(path, durable, false)
+        Self::sqlite_with(path, durable, true)
     }
 
     /// `reclaim`: shrink the file after compaction (incremental vacuum).
-    /// Costs about 15 ms of p99 commit latency under heavy load, because
-    /// SQLite then maintains extra pointer-map pages on every write; without
-    /// it, freed pages are reused and the file stays at its high-water mark.
+    /// In 12 alternating load-test pairs its latency cost was too small to
+    /// detect (p99 +3 ms, 95% CI -11 to +8 ms). Without it, freed pages are
+    /// reused and the file stays at its high-water mark.
     pub fn sqlite_with(path: &str, durable: bool, reclaim: bool) -> Result<Self> {
         Ok(Store::Sqlite(SqliteStore::open(path, durable, reclaim)?))
     }
